@@ -9,6 +9,29 @@ from importmanager.importmanager.controllers.charge_allocation_controller import
 from erpnext.accounts.utils import get_fiscal_year
 
 class ImportDoc(Document):
+	def validate(self):
+		self.check_requisition()
+
+	def check_requisition(self):
+		"""Every new import starts from an approved import requisition. Imports made before this
+		rule stay valid without one, but whatever is linked must qualify."""
+		if not self.material_request:
+			if self.is_new() or (self.get_doc_before_save() or {}).get("material_request"):
+				frappe.throw(frappe._("Choose the requisition this import fulfils."), frappe.MandatoryError)
+			return
+		if not self.is_new() and not self.has_value_changed("material_request"):
+			return
+		fields = ["docstatus", "company", "material_request_type"]
+		if frappe.db.has_column("Material Request", "custom_material_request_type"):
+			fields.append("custom_material_request_type")
+		request = frappe.db.get_value("Material Request", self.material_request, fields, as_dict=True)
+		if not request or request.docstatus != 1:
+			frappe.throw(frappe._("Requisition {0} is not approved yet.").format(self.material_request))
+		if request.company != self.company:
+			frappe.throw(frappe._("Requisition {0} belongs to another company.").format(self.material_request))
+		if request.material_request_type != "Purchase" or request.get("custom_material_request_type", "Import") != "Import":
+			frappe.throw(frappe._("Requisition {0} is not an import purchase requisition.").format(self.material_request))
+
 	def autoname(self):
 		"""Our own number, IMP-<fiscal year start>-001. The LC, contract or transfer
 		number is kept in "reference"; imports created earlier keep their names."""

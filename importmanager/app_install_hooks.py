@@ -64,8 +64,18 @@ def create_party_types():
         frappe.log_error(f"Error creating Party Types for Import Manager: {str(e)}", "Import Manager Party Type Creation Error")
         frappe.msgprint(f"Error creating party types: {str(e)}", alert=True)
 
+def ensure_import_naming():
+    """Imports carry their own number now. A site customization that names them after the LC
+    number would overwrite that number with ours on every save, so it is removed."""
+    for name in frappe.get_all("Property Setter", filters={"doc_type": "ImportDoc",
+            "property": ["in", ["autoname", "naming_rule"]]}, pluck="name"):
+        frappe.delete_doc("Property Setter", name, ignore_permissions=True, force=True)
+    frappe.clear_cache(doctype="ImportDoc")
+
+
 def ensure_import_fields():
     """A cash refund must be able to name its import, like the other vouchers."""
+    ensure_import_naming()
     if not frappe.db.exists("DocType", "Cash Receipt Voucher"):
         return
     from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
