@@ -576,7 +576,8 @@ def get_import_tax_rows(import_doc_name):
             i.custom_cd, i.custom_acd, i.custom_cess_amount, i.custom_stamnt, i.custom_ast, i.custom_it,
             i.custom_base_assessed_value, i.custom_base_assessment_difference
         from `tabLanded Cost Item` i join `tabLanded Cost Voucher` v on v.name = i.parent
-        where v.docstatus = 1 and v.custom_landed_cost_voucher_type = 'Import' and v.custom_import_document = %s""",
+        where v.docstatus = 1 and v.custom_landed_cost_voucher_type = 'Import' and v.custom_import_document = %s
+        and not exists (select 1 from `tabGoods Declaration` g where g.migrated_from = v.name and g.docstatus = 1)""",
         import_doc_name, as_dict=True)
     declared = frappe.db.sql(
         """select d.name as voucher, 'Goods Declaration' as voucher_type, i.item_code,

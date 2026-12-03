@@ -334,9 +334,11 @@ def import_sheet(import_document):
 		"invoices": service, "advances": advances, "summary": list(summary.values()), "items": items,
 		"declarations": figures.declarations,
 		# declarations typed the old way, as "Import" landed cost vouchers
-		"old_declarations": frappe.get_all("Landed Cost Voucher",
-			filters={"custom_import_document": doc.name, "docstatus": 1, "custom_landed_cost_voucher_type": "Import"},
-			fields=["name", "posting_date"], order_by="posting_date"),
+		"old_declarations": frappe.db.sql(
+			"""select v.name, v.posting_date from `tabLanded Cost Voucher` v
+			where v.docstatus = 1 and v.custom_landed_cost_voucher_type = 'Import' and v.custom_import_document = %s
+			and not exists (select 1 from `tabGoods Declaration` g where g.migrated_from = v.name and g.docstatus = 1)
+			order by v.posting_date""", doc.name, as_dict=True),
 		"to_declare": len(undeclared_lines(doc.name)),
 	}
 

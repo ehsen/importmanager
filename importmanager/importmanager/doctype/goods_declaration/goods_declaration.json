@@ -4,7 +4,7 @@
  "doctype": "DocType",
  "engine": "InnoDB",
  "links": [],
- "modified": "2026-12-03 12:00:00",
+ "modified": "2026-12-03 20:00:00.000000",
  "modified_by": "Administrator",
  "module": "Importmanager",
  "name": "Goods Declaration",
@@ -93,6 +93,7 @@
   "tax_journal",
   "variance_journal",
   "landed_cost_voucher",
+  "migrated_from",
   "amended_from"
  ],
  "fields": [
@@ -267,6 +268,16 @@
    "read_only": 1,
    "no_copy": 1,
    "allow_on_submit": 1
+  },
+  {
+   "fieldname": "migrated_from",
+   "fieldtype": "Link",
+   "label": "Brought Over From",
+   "options": "Landed Cost Voucher",
+   "read_only": 1,
+   "no_copy": 1,
+   "search_index": 1,
+   "description": "Set on declarations migrated from an old Import voucher; they posted nothing themselves."
   },
   {
    "fieldname": "amended_from",

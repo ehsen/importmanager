@@ -37,6 +37,8 @@ def share_by_value(total, values):
 class GoodsDeclaration(Document):
 	def validate(self):
 		self.company = frappe.db.get_value("ImportDoc", self.import_document, "company")
+		# only the migration writes this, straight to the database; a declaration being typed is never "migrated"
+		self.migrated_from = None
 		self.set_item_details()
 		self.distribute()
 		self.set_totals()
