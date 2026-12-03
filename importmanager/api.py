@@ -269,6 +269,68 @@ def _taxes(doc, submitted):
 		"total": flt(sum(totals[k] for k in NOT_COST), 2)}
 
 
+def _charge_type(doctype, name):
+	"""The Import Charge Type recorded on a document, wherever that doctype keeps it."""
+	if doctype in VOUCHERS:
+		return frappe.db.has_column(doctype, "import_charge_type") and frappe.db.get_value(doctype, name, "import_charge_type")
+	if doctype in ("Journal Entry", "Purchase Invoice"):
+		found = frappe.db.get_value(doctype, name, "custom_import_charge_type")
+		if not found and doctype == "Journal Entry" and frappe.db.has_column("Journal Entry Account", "custom_import_charge_type"):
+			found = frappe.db.get_value("Journal Entry Account",
+				{"parent": name, "custom_import_charge_type": ["is", "set"]}, "custom_import_charge_type")
+		return found
+	if doctype == "Landed Cost Voucher":
+		return frappe.db.get_value("Landed Cost Taxes and Charges",
+			{"parent": name, "parenttype": doctype, "custom_import_charge_type": ["is", "set"]}, "custom_import_charge_type")
+	return None
+
+
+def _remark(doctype, name):
+	field = {"Journal Entry": "user_remark", "Purchase Invoice": "remarks", "Payment Entry": "remarks"}.get(doctype,
+		"remarks" if doctype in VOUCHERS else None)
+	text = (field and frappe.db.get_value(doctype, name, field)) or ""
+	return "" if text.strip() == "No Remarks" else text.strip()
+
+
+def _describer(doc, figures):
+	"""(doctype, name) -> (particulars, remark): the charge type first; the long remark only as a note."""
+	declared, customs = {}, set()
+	for d in frappe.get_all("Goods Declaration", filters={"import_document": doc.name, "docstatus": 1},
+			fields=["gd_no", "tax_journal", "variance_journal"]):
+		declared[d.tax_journal] = declared[d.variance_journal] = d.gd_no
+	payable = frappe.get_cached_value("Company", doc.company, "custom_default_gov_payable_account")
+	if payable:
+		customs = set(frappe.db.sql_list(
+			"""select j.name from `tabJournal Entry` j join `tabJournal Entry Account` a on a.parent = j.name
+			where j.custom_import_document = %s and a.account = %s and a.credit > 0""", (doc.name, payable)))
+	goods = {i.name for i in figures.goods}
+	cache = {}
+
+	def describe(doctype, name):
+		if (doctype, name) not in cache:
+			remark = _remark(doctype, name)
+			if name in declared:
+				what = _("Customs duty (GD {0})").format(declared[name])
+			elif name in goods:
+				what = _("Goods invoice")
+			elif _charge_type(doctype, name):
+				what = _charge_type(doctype, name)
+			elif name in customs:
+				what = _("Customs duties and taxes")
+			elif doctype == "Purchase Invoice":
+				what = _("Vendor invoice")
+			elif doctype == "Payment Entry":
+				what = _("Payment to vendor") if frappe.db.get_value(doctype, name, "payment_type") == "Pay" else _("Money received")
+			else:
+				# nothing recorded: the first words of the remark say more than the doctype
+				first = remark.split("\n")[0].removeprefix("Note:").strip()
+				what = (first[:57] + "..." if len(first) > 60 else first) or _(doctype)
+			cache[(doctype, name)] = (what, remark[:300])
+		return cache[(doctype, name)]
+
+	return describe
+
+
 @frappe.whitelist()
 def import_sheet(import_document):
 	doc = frappe.get_doc("ImportDoc", import_document)
@@ -298,10 +360,7 @@ def import_sheet(import_document):
 			if not g.debit:
 				continue
 		per_voucher.setdefault((g.voucher_type, g.voucher_no), []).append(g)
-	declared = {}
-	for d in frappe.get_all("Goods Declaration", filters={"import_document": doc.name, "docstatus": 1},
-			fields=["gd_no", "tax_journal", "variance_journal"]):
-		declared[d.tax_journal] = declared[d.variance_journal] = d.gd_no
+	describe = _describer(doc, figures)
 	by_invoice = {i.name: i for i in figures.invoices}
 	charge_rows, summary = [], {}
 
@@ -327,25 +386,14 @@ def import_sheet(import_document):
 				add_summary(what, "invoices", rest, name)
 		else:
 			info = _voucher_info(doctype, name) or frappe._dict()
-			if name in declared:
-				what = _("Customs duty (GD {0})").format(declared[name])
-			else:
-				what = info.get("import_charge_type") or info.get("remarks") or _(doctype)
+			what = describe(doctype, name)[0]
 			party, ref = info.get("paid_to") or info.get("received_from_import_vendor"), name
 			column = "refunds" if amount < 0 and "Receipt" in doctype else "direct" if doctype in VOUCHERS or doctype == "Payment Entry" else "other"
 			add_summary(what, column, -amount if column == "refunds" else amount, name)
-		charge_rows.append({"date": lines[0].posting_date, "what": what, "party": party, "ref": ref, "amount": amount,
+		charge_rows.append({"date": lines[0].posting_date, "what": what, "note": describe(doctype, name)[1], "party": party, "ref": ref, "amount": amount,
 			"doctype": doctype, "name": name, "status": "Submitted"})
 	charge_rows.sort(key=lambda r: str(r["date"]))
 
-	# money on this import that is not stock cost, and recoverable taxes
-	other_rows = []
-	on_cost = set(per_voucher)
-	for doctype, name in submitted:
-		if doctype in VOUCHERS and (doctype, name) not in on_cost:
-			info = _voucher_info(doctype, name)
-			other_rows.append({"date": info.posting_date, "what": info.get("import_charge_type") or info.remarks or _(doctype),
-				"amount": info.amount, "doctype": doctype, "name": name})
 	tax = _taxes(doc, submitted)
 
 	drafts = []
@@ -360,14 +408,24 @@ def import_sheet(import_document):
 				"amount": d.total_duty, "doctype": doctype, "name": name, "status": "Draft"})
 		else:
 			info = _voucher_info(doctype, name) or frappe._dict()
-			drafts.append({"date": info.get("posting_date"), "what": info.get("import_charge_type") or info.get("remarks") or _(doctype),
+			drafts.append({"date": info.get("posting_date"), "what": describe(doctype, name)[0],
 				"party": info.get("paid_to"), "amount": info.get("amount"), "doctype": doctype, "name": name,
 				"status": info.get("workflow_state") or "Draft"})
 
 	ledger, balance = [], 0
 	for g in _gl(submitted, [unallocated, margin_account]):
 		balance = flt(balance + g.debit - g.credit, 2)
-		ledger.append({"date": g.posting_date, "account": g.account, "particulars": (g.remarks or "")[:140], "party": g.party,
+		what, note = describe(g.voucher_type, g.voucher_no)
+		if g.voucher_no in {i.name for i in figures.goods}:
+			what = _("Landed cost moved into stock") if g.credit else _("Charges on goods invoice")
+		party = g.party
+		if not party and g.voucher_type == "Purchase Invoice":
+			party = by_invoice[g.voucher_no].supplier
+		elif not party and g.voucher_type in VOUCHERS:
+			info = _voucher_info(g.voucher_type, g.voucher_no)
+			party = info.get("paid_to") or info.get("received_from_import_vendor")
+		ledger.append({"date": g.posting_date, "account": frappe.get_cached_value("Account", g.account, "account_name"),
+			"particulars": what, "note": note, "party": party,
 			"doctype": g.voucher_type, "name": g.voucher_no, "debit": g.debit, "credit": g.credit, "balance": balance})
 
 	service = [i for i in figures.invoices if i.kind == SERVICE]
@@ -392,7 +450,7 @@ def import_sheet(import_document):
 		"figures": {"total": figures.total, "in_stock": figures.in_stock, "waiting": figures.waiting, "margin": figures.margin,
 			"qty": figures.qty, "taxes": tax["total"], "with_taxes": flt(figures.total + tax["total"], 2)},
 		"tax": tax,
-		"goods": goods_rows, "charges": charge_rows, "other": other_rows, "drafts": drafts, "ledger": ledger,
+		"goods": goods_rows, "charges": charge_rows, "drafts": drafts, "ledger": ledger,
 		"invoices": service, "advances": advances, "summary": list(summary.values()), "items": items,
 		"declarations": figures.declarations,
 		# declarations typed the old way, as "Import" landed cost vouchers
