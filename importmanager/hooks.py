@@ -180,7 +180,9 @@ doc_events = {
 	},
     "Purchase Invoice": {
 		"on_update": "importmanager.import_utils.set_expense_head",
-        "on_submit": "importmanager.import_utils.on_submit_purchase_invoice",
+        "on_submit": ["importmanager.import_utils.on_submit_purchase_invoice", "importmanager.api.on_submit_import_invoice"],
+        "before_cancel": "importmanager.api.before_cancel_import_invoice",
+        "before_validate": "importmanager.api.apply_import_advances",
         "on_cancel": "importmanager.import_utils.on_cancel_purchase_invoice",
         "autoname": "importmanager.import_utils.autoname_purchase_invoice"
 	},

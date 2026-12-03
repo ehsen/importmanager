@@ -349,7 +349,7 @@ def import_sheet(import_document):
 	lc = None
 	if doc.lc_no and frappe.db.exists("Letter Of Credit", doc.lc_no):
 		lc = frappe.db.get_value("Letter Of Credit", doc.lc_no,
-			["name", "currency_code", "lc_amount", "exchange_rate", "issuing_bank"], as_dict=True)
+			["name", "currency_code", "lc_amount", "exchange_rate", "issuing_bank", "expiry_date", "payment_bank_account"], as_dict=True)
 
 	# cost rows: goods invoices, then what each other voucher put on the charges account
 	goods_rows = [{"date": i.posting_date, "what": _("Goods invoice"), "party": i.supplier, "ref": i.bill_no,
@@ -456,6 +456,7 @@ def import_sheet(import_document):
 			"qty": figures.qty, "taxes": tax["total"], "with_taxes": flt(figures.total + tax["total"], 2)},
 		"tax": tax,
 		"bank": _lc_position(figures, submitted, margin_account),
+		"supplier": _supplier_position(doc, figures, submitted),
 		"goods": goods_rows, "charges": charge_rows, "drafts": drafts, "ledger": ledger,
 		"invoices": service, "advances": advances, "summary": list(summary.values()), "items": items,
 		"declarations": figures.declarations,
@@ -498,7 +499,8 @@ def import_requisitions(doctype, txt, searchfield, start, page_len, filters):
 
 
 @frappe.whitelist(methods=["POST"])
-def create_import(supplier, company, paid_by, material_request=None, date=None, reference=None, bl_no=None):
+def create_import(supplier, company, paid_by, material_request=None, date=None, reference=None, bl_no=None,
+		lc_amount=None, currency_code=None, exchange_rate=None, bank_account=None, expiry_date=None, margin=None):
 	"""A new import under our own number; the bank's or supplier's number is the reference."""
 	reference = (reference or "").strip() or None
 	if paid_by not in PAID_BY:
@@ -514,7 +516,15 @@ def create_import(supplier, company, paid_by, material_request=None, date=None, 
 	doc.update({"supplier": supplier, "company": company, "date": date or today(), "paid_by": paid_by,
 		"material_request": material_request, "reference": reference,
 		"lc_no": reference if paid_by == "Letter Of Credit" else None, "bl_no": bl_no})
+	terms = {"lc_amount": lc_amount, "currency_code": currency_code, "exchange_rate": exchange_rate,
+		"bank_account": bank_account, "expiry_date": expiry_date}
+	if paid_by == "Letter Of Credit":
+		_check_lc_terms(terms)
 	doc.insert()
+	if paid_by == "Letter Of Credit":
+		_write_lc(doc, terms)
+		if flt(margin) > 0:
+			_pay_margin(doc, flt(margin), bank_account, doc.date)
 	return doc.name
 
 
@@ -559,45 +569,264 @@ def attach_invoice(import_document, invoice):
 		pi.save()
 
 
-@frappe.whitelist()
-def transfer_to_lc(import_document):
-	"""An unsaved journal moving the unpaid goods invoices from the supplier to LC Outstanding:
-	on a letter of credit the bank, not the supplier, is who we owe."""
-	doc, figures, _submitted, _margin = _lc_journal_state(import_document)
-	invoices = [i for i in figures.goods if flt(i.outstanding_amount) >= 1]
-	if not invoices:
-		frappe.throw(_("No goods invoice of this import is waiting to be moved to the LC."))
-	rows, total = [], 0
-	for i in invoices:
-		account = frappe.db.get_value("Purchase Invoice", i.name, "credit_to")
-		base = flt(flt(i.outstanding_amount) * flt(i.conversion_rate), 2)
-		total += base
-		rows.append({"account": account, "party_type": "Supplier", "party": i.supplier,
-			"exchange_rate": i.conversion_rate, "debit_in_account_currency": i.outstanding_amount, "debit": base,
-			"reference_type": "Purchase Invoice", "reference_name": i.name})
-	rows.append({"account": _lc_account(), "exchange_rate": 1, "credit_in_account_currency": flt(total, 2), "credit": flt(total, 2)})
-	return _unsaved_journal(doc, rows, _("Transferred to LC Outstanding: the bank pays the supplier"))
+# ---------------------------------------------------------------- letter of credit
+# The user never opens a Letter Of Credit or a journal: the LC terms are typed on the import,
+# the goods invoice moves to the bank by itself, and paying the bank is one box on the sheet.
+TRANSFER_REMARK = "Transferred to LC Outstanding: the bank pays the supplier"
+LC_FIELDS = ("lc_amount", "currency_code", "exchange_rate", "bank_account", "expiry_date")
 
 
-@frappe.whitelist()
-def settle_lc(import_document):
-	"""An unsaved journal for the bank's settlement: LC Outstanding is cleared from the margin it
-	holds and the rest from the LC's bank account. Edit it to match the bank advice."""
-	doc, figures, submitted, margin_account = _lc_journal_state(import_document)
-	position = _lc_position(figures, submitted, margin_account)
-	if position["owed"] <= 0:
-		frappe.throw(_("Nothing is owed to the bank on this import. Transfer the invoice to the LC first."))
-	bank = doc.lc_no and frappe.db.get_value("Letter Of Credit", doc.lc_no, "payment_bank_account")
+def _check_lc_terms(terms):
+	if flt(terms.get("lc_amount")) <= 0 or flt(terms.get("exchange_rate")) <= 0 or not terms.get("currency_code"):
+		frappe.throw(_("Enter the LC amount, its currency and the exchange rate."))
+	if not terms.get("expiry_date"):
+		frappe.throw(_("Enter the LC expiry date."))
+	bank = terms.get("bank_account") and frappe.db.get_value("Bank Account",
+		{"account": terms.get("bank_account"), "is_company_account": 1}, "bank")
 	if not bank:
-		frappe.throw(_("Set the payment bank account on the Letter Of Credit."))
-	margin = flt(max(0, min(position["margin"], position["owed"])), 2)
-	amount = position["owed"]
-	rows = [{"account": position["account"], "debit_in_account_currency": amount, "debit": amount}]
+		frappe.throw(_("Choose the company bank account the LC is opened with."))
+	return bank
+
+
+def _write_lc(doc, terms):
+	"""Keep the Letter Of Credit record behind the import up to date. It posts nothing."""
+	bank = _check_lc_terms(terms)
+	values = {"lc_amount": flt(terms.get("lc_amount")), "currency_code": terms.get("currency_code"),
+		"exchange_rate": flt(terms.get("exchange_rate")), "expiry_date": terms.get("expiry_date"),
+		"payment_bank_account": terms.get("bank_account"), "issuing_bank": bank}
+	if doc.lc_no and frappe.db.exists("Letter Of Credit", doc.lc_no):
+		lc = frappe.get_doc("Letter Of Credit", doc.lc_no)
+		values["base_lc_amount"] = flt(values["lc_amount"] * values["exchange_rate"], 2)
+		lc.db_set(values)
+		lc.add_comment("Info", _("LC terms changed from import {0}").format(doc.name))
+		return lc.name
+	if not doc.lc_no:
+		doc.db_set("lc_no", doc.reference)
+	lc = frappe.new_doc("Letter Of Credit")
+	lc.update(dict(values, import_document=doc.name, lc_no=doc.lc_no, issuing_date=doc.date, effective_date=doc.date,
+		applicant=doc.company, benificiary=doc.supplier, payment_terms="Sight Payment", status="Active"))
+	# the right to enter the import is the right to record its LC terms
+	lc.flags.ignore_permissions = True
+	lc.insert()
+	lc.submit()
+	return lc.name
+
+
+@frappe.whitelist(methods=["POST"])
+def save_lc(import_document, terms):
+	doc = _open_import(import_document)
+	terms = frappe._dict(frappe.parse_json(terms))
+	if not doc.reference and not doc.lc_no:
+		doc.db_set("reference", terms.get("lc_no"))
+	if not (doc.lc_no or doc.reference):
+		frappe.throw(_("Enter the LC number."))
+	name = _write_lc(doc, terms)
+	if flt(terms.get("margin")) > 0:
+		_pay_margin(doc, flt(terms.margin), terms.bank_account, today())
+	return name
+
+
+def _journal(doc, rows, remark, date, post_as_system=False):
+	entry = frappe.new_doc("Journal Entry")
+	entry.update({"voucher_type": "Journal Entry", "company": doc.company, "posting_date": date, "multi_currency": 1,
+		"custom_import_document": doc.name, "user_remark": remark})
+	for row in rows:
+		row.setdefault("exchange_rate", 1)
+		# a foreign-currency supplier line converts by its own currency
+		row["account_currency"] = frappe.get_cached_value("Account", row["account"], "account_currency")
+		entry.append("accounts", row)
+	entry.flags.ignore_permissions = post_as_system
+	entry.insert()
+	entry.submit()
+	enqueue_import_doc_refresh(doc.name)
+	return entry.name
+
+
+def _margin_account():
+	account = frappe.db.get_single_value("Import Manager Settings", "lc_margin_account")
+	if not account or frappe.db.get_value("Account", account, "account_type") in ("Bank", "Cash"):
+		frappe.throw(_("Set the LC Margin Account in Import Manager Settings to the margin account, not a bank account."))
+	return account
+
+
+def _line(account, amount):
+	"""Positive is a debit, negative a credit."""
+	side = "debit" if amount > 0 else "credit"
+	return {"account": account, side: abs(flt(amount, 2)), f"{side}_in_account_currency": abs(flt(amount, 2))}
+
+
+def _pay_margin(doc, amount, bank_account, date):
+	return _journal(doc, [_line(_margin_account(), amount), _line(bank_account, -amount)],
+		_("LC margin held by the bank"), date)
+
+
+def move_invoice_to_lc(invoice):
+	"""On a letter of credit the bank, not the supplier, is who we owe: the goods invoice is moved
+	to LC Outstanding as soon as it is submitted. Returns the journal, if one was needed."""
+	pi = frappe.db.get_value("Purchase Invoice", invoice, ["name", "docstatus", "custom_purchase_invoice_type",
+		"custom_import_document", "outstanding_amount", "conversion_rate", "credit_to", "supplier", "posting_date",
+		"is_return"], as_dict=True)
+	if not pi or pi.docstatus != 1 or pi.is_return or pi.custom_purchase_invoice_type != "Import" \
+			or not pi.custom_import_document or flt(pi.outstanding_amount) < 1:
+		return None
+	doc = frappe.get_doc("ImportDoc", pi.custom_import_document)
+	if doc.paid_by != "Letter Of Credit":
+		return None
+	if not _lc_account():
+		frappe.msgprint(_("Set the LC Outstanding Account in Import Manager Settings; {0} is still owed to the supplier.").format(pi.name))
+		return None
+	base = flt(flt(pi.outstanding_amount) * flt(pi.conversion_rate), 2)
+	supplier = {"account": pi.credit_to, "party_type": "Supplier", "party": pi.supplier, "exchange_rate": pi.conversion_rate,
+		"debit_in_account_currency": pi.outstanding_amount, "debit": base, "reference_type": "Purchase Invoice", "reference_name": pi.name}
+	# an automatic consequence of submitting the invoice, which is where permission was checked
+	return _journal(doc, [supplier, _line(_lc_account(), -base)], TRANSFER_REMARK, pi.posting_date, post_as_system=True)
+
+
+def on_submit_import_invoice(pi, method=None):
+	move_invoice_to_lc(pi.name)
+
+
+def before_cancel_import_invoice(pi, method=None):
+	"""Undo the automatic move to the bank before the invoice itself is cancelled."""
+	if pi.custom_purchase_invoice_type != "Import" or not pi.custom_import_document or not _lc_account():
+		return
+	journals = frappe.db.sql(
+		"""select j.name, sum(a.debit) as amount from `tabJournal Entry` j join `tabJournal Entry Account` a on a.parent = j.name
+		where j.docstatus = 1 and j.user_remark = %s and a.reference_type = 'Purchase Invoice' and a.reference_name = %s
+		group by j.name""", (_(TRANSFER_REMARK), pi.name), as_dict=True)
+	if not journals:
+		return
+	docs = _documents([pi.custom_import_document])[pi.custom_import_document]
+	owed = sum(g.credit - g.debit for g in _gl([(d, n) for d, n, s in docs if s == 1], [_lc_account()]))
+	if flt(owed - sum(j.amount for j in journals), 2) < -1:
+		frappe.throw(_("The bank has already been paid for this invoice. Cancel that payment journal first."))
+	for row in journals:
+		journal = frappe.get_doc("Journal Entry", row.name)
+		journal.flags.ignore_permissions = True
+		journal.cancel()
+
+
+@frappe.whitelist(methods=["POST"])
+def pay_bank(import_document, date, bank_account, amount, margin, paid):
+	"""The bank has settled: clear LC Outstanding from the margin it holds and from our account.
+	Any difference against the bank advice stays with the import's charges."""
+	doc = _open_import(import_document)
+	frappe.has_permission("Journal Entry", "submit", throw=True)
+	if not _lc_account():
+		frappe.throw(_("Set the LC Outstanding Account in Import Manager Settings."))
+	account = frappe.db.get_value("Account", bank_account, ["account_type", "company"], as_dict=True)
+	if not account or account.account_type != "Bank" or account.company != doc.company:
+		frappe.throw(_("Choose a bank account of {0}.").format(doc.company))
+	# invoices submitted before this was automatic are moved first
+	for name in frappe.get_all("Purchase Invoice", filters={"custom_import_document": doc.name, "docstatus": 1,
+			"custom_purchase_invoice_type": "Import", "outstanding_amount": [">=", 1]}, pluck="name"):
+		move_invoice_to_lc(name)
+	unallocated, margin_account, _warning = _accounts(doc.company)
+	docs = _documents([doc.name])[doc.name]
+	figures = _figures(doc.name, doc.company, docs, margin_account, unallocated)
+	position = _lc_position(figures, [(d, n) for d, n, s in docs if s == 1], margin_account)
+	amount, margin, paid = flt(amount, 2), flt(margin, 2), flt(paid, 2)
+	if amount <= 0 or amount > position["owed"] + 0.01:
+		frappe.throw(_("The amount settled must be above zero and not more than the {0} owed to the bank.").format(position["owed"]))
+	if margin < 0 or margin > position["margin"] + 0.01 or paid < 0 or not (margin or paid):
+		frappe.throw(_("Margin used cannot exceed the {0} held, and amounts cannot be negative.").format(position["margin"]))
+	difference = flt(amount - margin - paid, 2)
+	rows = [_line(position["account"], amount)]
 	if margin:
-		rows.append({"account": margin_account, "credit_in_account_currency": margin, "credit": margin})
-	if amount - margin:
-		rows.append({"account": bank, "credit_in_account_currency": flt(amount - margin, 2), "credit": flt(amount - margin, 2)})
-	return _unsaved_journal(doc, [dict(r, exchange_rate=1) for r in rows], _("LC settled by the bank: margin applied, balance from the bank"))
+		rows.append(_line(margin_account, -margin))
+	if paid:
+		rows.append(_line(bank_account, -paid))
+	if difference:
+		rows.append(_line(unallocated, -difference))
+	return _journal(doc, rows, _("LC settled by the bank: margin applied, balance from the bank"), date)
+
+
+# ---------------------------------------------------------------- wire transfer and other payments
+# Without a letter of credit the supplier is who we owe. Paying them is one box on the sheet,
+# before the invoice (an advance) or after it.
+def _supplier_position(doc, figures, submitted):
+	from erpnext.accounts.party import get_party_account
+
+	invoices = sorted([i for i in figures.goods if flt(i.outstanding_amount) > 0.005], key=lambda i: str(i.posting_date))
+	account = (frappe.db.get_value("Purchase Invoice", invoices[0].name, "credit_to") if invoices
+		else get_party_account("Supplier", doc.supplier, doc.company))
+	currency = frappe.get_cached_value("Account", account, "account_currency")
+	payments = frappe.get_all("Payment Entry", filters={"name": ["in", [n for d, n in submitted if d == "Payment Entry"] or [""]],
+		"party_type": "Supplier", "party": doc.supplier, "payment_type": "Pay"},
+		fields=["name", "received_amount", "unallocated_amount", "base_paid_amount"])
+	rate = invoices and frappe.db.get_value("Purchase Invoice", invoices[0].name, "conversion_rate")
+	return {"account": account, "currency": currency, "invoices": [i.name for i in invoices],
+		"due": flt(sum(flt(i.outstanding_amount) for i in invoices), 2), "rate": flt(rate),
+		"paid": flt(sum(p.received_amount for p in payments), 2), "paid_base": flt(sum(p.base_paid_amount for p in payments), 2),
+		"advance": flt(sum(p.unallocated_amount for p in payments), 2)}
+
+
+@frappe.whitelist(methods=["POST"])
+def pay_supplier(import_document, date, bank_account, amount, paid=None, reference=None):
+	"""Money sent to the supplier: "amount" in the supplier's currency, "paid" what our bank debited.
+	It settles the import's unpaid goods invoices; anything beyond them stays as an advance. ERPNext
+	books the exchange difference against the invoice rate."""
+	doc = _open_import(import_document)
+	frappe.has_permission("Payment Entry", "submit", throw=True)
+	if doc.paid_by == "Letter Of Credit":
+		frappe.throw(_("This import is on a letter of credit: use Pay Bank."))
+	bank = frappe.db.get_value("Account", bank_account, ["account_type", "company", "account_currency"], as_dict=True)
+	if not bank or bank.account_type not in ("Bank", "Cash") or bank.company != doc.company:
+		frappe.throw(_("Choose a cash or bank account of {0}.").format(doc.company))
+	unallocated, margin_account, _warning = _accounts(doc.company)
+	docs = _documents([doc.name])[doc.name]
+	figures = _figures(doc.name, doc.company, docs, margin_account, unallocated)
+	position = _supplier_position(doc, figures, [(d, n) for d, n, s in docs if s == 1])
+	amount = flt(amount, 2)
+	local = position["currency"] == bank.account_currency
+	paid = amount if local else flt(paid, 2)
+	if amount <= 0 or paid <= 0:
+		frappe.throw(_("Enter the amount sent to the supplier and what the bank debited."))
+	entry = frappe.new_doc("Payment Entry")
+	entry.update({"payment_type": "Pay", "company": doc.company, "posting_date": date, "party_type": "Supplier",
+		"party": doc.supplier, "paid_from": bank_account, "paid_to": position["account"],
+		"paid_from_account_currency": bank.account_currency, "paid_to_account_currency": position["currency"],
+		"paid_amount": paid, "received_amount": amount, "source_exchange_rate": 1,
+		"target_exchange_rate": flt(paid / amount, 9), "reference_no": reference or doc.reference or doc.name,
+		"reference_date": date, "custom_import_document": doc.name})
+	left = amount
+	for name in position["invoices"]:
+		if left <= 0.005:
+			break
+		pi = frappe.db.get_value("Purchase Invoice", name, ["grand_total", "outstanding_amount", "conversion_rate", "bill_no"], as_dict=True)
+		take = flt(min(left, pi.outstanding_amount), 2)
+		entry.append("references", {"reference_doctype": "Purchase Invoice", "reference_name": name, "bill_no": pi.bill_no,
+			"total_amount": pi.grand_total, "outstanding_amount": pi.outstanding_amount, "allocated_amount": take,
+			"exchange_rate": pi.conversion_rate})
+		left = flt(left - take, 2)
+	entry.setup_party_account_field()
+	entry.set_missing_values()
+	entry.insert()
+	entry.submit()
+	enqueue_import_doc_refresh(doc.name)
+	return entry.name
+
+
+def apply_import_advances(pi, method=None):
+	"""A goods invoice of a wire-transfer import takes up what was already paid ahead on that import."""
+	if pi.custom_purchase_invoice_type != "Import" or not pi.custom_import_document or pi.is_return:
+		return
+	if frappe.db.get_value("ImportDoc", pi.custom_import_document, "paid_by") == "Letter Of Credit":
+		return
+	ours = set(frappe.get_all("Payment Entry", filters={"custom_import_document": pi.custom_import_document, "docstatus": 1,
+		"party_type": "Supplier", "party": pi.supplier, "unallocated_amount": [">", 0]}, pluck="name"))
+	if not ours:
+		return
+	pi.set("advances", [a for a in pi.get("advances") if a.reference_name not in ours])
+	left = flt(pi.grand_total) - sum(flt(a.allocated_amount) for a in pi.advances)
+	for row in pi.get_advance_entries(include_unallocated=True):
+		if row.reference_name in ours and left > 0.005:
+			take = flt(min(left, row.amount), 2)
+			pi.append("advances", {"reference_type": row.reference_type, "reference_name": row.reference_name,
+				"reference_row": row.get("reference_row"), "remarks": row.remarks, "advance_amount": row.amount,
+				"allocated_amount": take, "ref_exchange_rate": row.exchange_rate, "difference_posting_date": pi.posting_date})
+			left -= take
+	# ERPNext's own validation, which follows, totals the advances
 
 
 @frappe.whitelist()
@@ -627,33 +856,6 @@ def pay_customs(declaration):
 		"paid_from_account_currency": bank and frappe.get_cached_value("Account", bank, "account_currency"),
 		"reference_no": gd.gd_no, "reference_date": today(), "custom_import_document": gd.import_document,
 		"remarks": _("Duty and taxes of GD {0} paid to Customs").format(gd.gd_no)})
-	out = entry.as_dict()
-	out["__islocal"] = 1
-	return out
-
-
-def _lc_journal_state(import_document):
-	doc = _open_import(import_document)
-	frappe.has_permission("Journal Entry", "create", throw=True)
-	if not _lc_account():
-		frappe.throw(_("Set the LC Outstanding Account in Import Manager Settings."))
-	unallocated, margin_account, _warning = _accounts(doc.company)
-	docs = _documents([doc.name])[doc.name]
-	for doctype, name, docstatus in docs:
-		if docstatus == 0 and doctype == "Journal Entry" and frappe.db.exists("Journal Entry Account", {"parent": name, "account": _lc_account()}):
-			frappe.throw(_("Draft journal {0} is already waiting on this LC. Submit or delete it first.").format(name))
-	figures = _figures(doc.name, doc.company, docs, margin_account, unallocated)
-	return doc, figures, [(d, n) for d, n, s in docs if s == 1], margin_account
-
-
-def _unsaved_journal(doc, rows, remark):
-	entry = frappe.new_doc("Journal Entry")
-	entry.update({"voucher_type": "Journal Entry", "company": doc.company, "posting_date": today(), "multi_currency": 1,
-		"custom_import_document": doc.name, "user_remark": remark})
-	for row in rows:
-		# the journal screen converts by these, so a foreign-currency supplier line needs its own currency
-		row["account_currency"] = frappe.get_cached_value("Account", row["account"], "account_currency")
-		entry.append("accounts", row)
 	out = entry.as_dict()
 	out["__islocal"] = 1
 	return out
