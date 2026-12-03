@@ -63,3 +63,16 @@ def create_party_types():
     except Exception as e:
         frappe.log_error(f"Error creating Party Types for Import Manager: {str(e)}", "Import Manager Party Type Creation Error")
         frappe.msgprint(f"Error creating party types: {str(e)}", alert=True)
+
+def ensure_import_fields():
+    """A cash refund must be able to name its import, like the other vouchers."""
+    if not frappe.db.exists("DocType", "Cash Receipt Voucher"):
+        return
+    from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+    create_custom_fields({"Cash Receipt Voucher": [
+        {"fieldname": "import_document", "label": "Import Document", "fieldtype": "Link",
+         "options": "ImportDoc", "insert_after": "company", "module": "Importmanager"},
+        {"fieldname": "import_charge_type", "label": "Import Charge Type", "fieldtype": "Link",
+         "options": "Import Charge Type", "insert_after": "import_document", "module": "Importmanager"},
+    ]})

@@ -22,7 +22,7 @@ def create_journal_voucher(title, posting_date, accounts,import_document=None):
                          {"account": "Debtors - CO", "debit": 1000, "credit": 0},
                          {"account": "Sales - CO", "debit": 0, "credit": 1000},
                      ]
-    :return: Name of the created Journal Entry or an error message.
+    :return: Name of the created Journal Entry.
     """
     # Determine company from accounts or import_document
     company = None
@@ -88,8 +88,7 @@ def create_journal_voucher(title, posting_date, accounts,import_document=None):
     # Validate and save the document
     jv.insert()
     jv.submit()
-    
-    return f"Journal Entry '{jv.name}' created successfully."
+    return jv.name
 
 
 def create_gl_entries(posting_date, accounts, company):
@@ -212,12 +211,21 @@ def create_consolidated_import_taxes_jv(landed_cost_voucher):
     # Get GD number from ImportDoc
     import_doc = frappe.get_doc("ImportDoc", lcv_doc.custom_import_document)
     gd_no = import_doc.gd_no if import_doc.gd_no else "NO-GD"
-    
+
+    return post_import_tax_journals(lcv_doc.get("items"), company, lcv_doc.posting_date, gd_no, lcv_doc.custom_import_document)
+
+
+def post_import_tax_journals(rows, company, posting_date, gd_no, import_document):
+    """Tax journals for the rows of a GD (Landed Cost Items or Goods Declaration shares).
+    Returns (tax_journal, variance_journal)."""
+    if isinstance(company, str):
+        company = frappe.get_cached_doc("Company", company)
+    tax_journal = variance_journal = None
     # Initialize lists for different types of entries
     regular_tax_entries = []
     assessment_entries = []
     
-    for item in lcv_doc.get("items"):
+    for item in rows:
         try:
             # Collect assessment variance entries
             if item.custom_base_assessment_difference > 0:
@@ -245,11 +253,11 @@ def create_consolidated_import_taxes_jv(landed_cost_voucher):
     
 
     if assessment_entries:
-        create_journal_voucher(
+        variance_journal = create_journal_voucher(
             f"Assessment Variance Transfer - GD-{gd_no}",
-            lcv_doc.posting_date,
+            posting_date,
             assessment_entries,
-            import_document=lcv_doc.custom_import_document
+            import_document=import_document
         )
     
 
@@ -282,15 +290,16 @@ def create_consolidated_import_taxes_jv(landed_cost_voucher):
         
         # Convert consolidated entries to list
         final_entries = list(consolidated_entries.values())
-        frappe.log_error(message=f"{final_entries}",title="final entries")
         
         # Create single JV for all tax entries
-        create_journal_voucher(
+        tax_journal = create_journal_voucher(
             f"Consolidated Import Taxes - GD-{gd_no}",
-            lcv_doc.posting_date,
+            posting_date,
             final_entries,
-            import_document=lcv_doc.custom_import_document
+            import_document=import_document
         )
+    return tax_journal, variance_journal
+
 
 def create_import_taxes_jv(landed_cost_voucher):
     lcv_doc = frappe.get_doc("Landed Cost Voucher",landed_cost_voucher)
@@ -555,55 +564,47 @@ def update_line_items(import_doc_name):
     
     import_doc.save()
 
-def get_customs_duty(import_doc_name):
-    lcv = frappe.get_list("Landed Cost Voucher",filters={'custom_import_document':import_doc_name, 'docstatus':1},fields=['name'],pluck='name',ignore_permissions=True)
-    custom_duty = 0
-    acd = 0
-    cess = 0
-    stamnt = 0
-    ast = 0
-    it = 0
-    item_wise_duty = {}
-    print(f"lcv is {lcv}")
-    
-    # Check if lcv list is empty
-    if not lcv:
-        return {
-            'landed_cost_voucher_name': None,
-            'item_wise_duty': item_wise_duty,
-            'total': {
-                'custom_duty': custom_duty,
-                'acd': acd,
-                'cess': cess,
-                'stamnt': stamnt,
-                'ast': ast,
-                'it': it
-            }
-        }
-    
-    for item in lcv:
-        lcv_doc = frappe.get_doc("Landed Cost Voucher",item,ignore_permissions=True)
-        for lcv_item in lcv_doc.items:
-            custom_duty += lcv_item.custom_cd
-            acd += lcv_item.custom_acd
-            cess += lcv_item.custom_cess_amount
-            stamnt += lcv_item.custom_stamnt
-            ast += lcv_item.custom_ast
-            it += lcv_item.custom_it
-            if lcv_item.item_code not in item_wise_duty:
-                item_wise_duty[lcv_item.item_code] = {'custom_duty':lcv_item.custom_cd,'acd':lcv_item.custom_acd,'cess':
-                lcv_item.custom_cess_amount,'stamnt':lcv_item.custom_stamnt,'ast':lcv_item.custom_ast,'it':lcv_item.custom_it}
-            elif lcv_item.item_code in item_wise_duty:
-                item_wise_duty[lcv_item.item_code]['custom_duty'] += lcv_item.custom_cd
-                item_wise_duty[lcv_item.item_code]['acd'] += lcv_item.custom_acd
-                item_wise_duty[lcv_item.item_code]['cess'] += lcv_item.custom_cess_amount
-                item_wise_duty[lcv_item.item_code]['stamnt'] += lcv_item.custom_stamnt
-                item_wise_duty[lcv_item.item_code]['ast'] += lcv_item.custom_ast
-                item_wise_duty[lcv_item.item_code]['it'] += lcv_item.custom_it
-        
-    return {'landed_cost_voucher_name':lcv[0],'item_wise_duty':item_wise_duty,'total':{'custom_duty':custom_duty,'acd':acd,'cess':cess,'stamnt':stamnt,'ast':ast,'it':it}}
+TAX_KEYS = ("custom_cd", "custom_acd", "custom_cess_amount", "custom_stamnt", "custom_ast", "custom_it",
+            "custom_base_assessed_value", "custom_base_assessment_difference")
 
-    
+
+def get_import_tax_rows(import_doc_name):
+    """Duty and tax per declared invoice line, from submitted Goods Declarations and from the
+    older "Import" Landed Cost Vouchers. RD is part of custom duty, as it posts."""
+    legacy = frappe.db.sql(
+        """select v.name as voucher, 'Landed Cost Voucher' as voucher_type, i.item_code, i.purchase_receipt_item,
+            i.custom_cd, i.custom_acd, i.custom_cess_amount, i.custom_stamnt, i.custom_ast, i.custom_it,
+            i.custom_base_assessed_value, i.custom_base_assessment_difference
+        from `tabLanded Cost Item` i join `tabLanded Cost Voucher` v on v.name = i.parent
+        where v.docstatus = 1 and v.custom_landed_cost_voucher_type = 'Import' and v.custom_import_document = %s""",
+        import_doc_name, as_dict=True)
+    declared = frappe.db.sql(
+        """select d.name as voucher, 'Goods Declaration' as voucher_type, i.item_code,
+            i.purchase_invoice_item as purchase_receipt_item, i.cd + i.rd as custom_cd, i.acd as custom_acd,
+            i.cess as custom_cess_amount, i.sales_tax as custom_stamnt, i.ast as custom_ast, i.income_tax as custom_it,
+            i.assessed_value as custom_base_assessed_value, i.assessment_difference as custom_base_assessment_difference
+        from `tabGD Item` i join `tabGoods Declaration` d on d.name = i.parent
+        where d.docstatus = 1 and d.import_document = %s""",
+        import_doc_name, as_dict=True)
+    return legacy + declared
+
+
+def get_customs_duty(import_doc_name):
+    names = {"custom_cd": "custom_duty", "custom_acd": "acd", "custom_cess_amount": "cess",
+             "custom_stamnt": "stamnt", "custom_ast": "ast", "custom_it": "it"}
+    total = {v: 0 for v in names.values()}
+    item_wise_duty = {}
+    rows = get_import_tax_rows(import_doc_name)
+    for row in rows:
+        by_item = item_wise_duty.setdefault(row.item_code, {v: 0 for v in names.values()})
+        for field, key in names.items():
+            total[key] += row.get(field) or 0
+            by_item[key] += row.get(field) or 0
+    return {'landed_cost_voucher_name': rows[0].voucher if rows else None,
+            'voucher_type': rows[0].voucher_type if rows else None,
+            'item_wise_duty': item_wise_duty, 'total': total}
+
+
 def update_misc_import_charges(import_doc_name):
     # This function will fetch all charges not covered in service invoices
     # For now it ll deal with LC Charges/ Any Exchange Gains/Losses
@@ -636,13 +637,13 @@ def update_misc_import_charges(import_doc_name):
     # Only add customs duty entries if there are actual LCV documents
     if total_customs_duty >= 0 and lcv_doc:
         import_doc.append("linked_misc_import_charges", {'import_charge_type':'Customs Duty',
-        'amount':total_customs_duty,'document_type':'Landed Cost Voucher','document_name':lcv_doc,
+        'amount':total_customs_duty,'document_type':lcv_data.get('voucher_type') or 'Landed Cost Voucher','document_name':lcv_doc,
         'paid_to':'Pakistan Customs'})
         print('appended row')
     
     if total_cess > 0 and lcv_doc:
         import_doc.append("linked_misc_import_charges", {'import_charge_type':'Cess',
-        'amount':total_cess,'document_type':'Landed Cost Voucher','document_name':lcv_doc,
+        'amount':total_cess,'document_type':lcv_data.get('voucher_type') or 'Landed Cost Voucher','document_name':lcv_doc,
         'paid_to':'Sindh Excise and Taxation'})
     
     
@@ -891,6 +892,26 @@ def update_bank_receipt_vouchers(import_doc_name):
     import_doc.save()
 
 
+def update_cash_receipt_vouchers(import_doc_name):
+    """Cash refunds on an import reduce its charges, as bank receipts do."""
+    if not frappe.db.has_column("Cash Receipt Voucher", "import_document"):
+        return
+    names = frappe.get_all("Cash Receipt Voucher", filters={"import_document": import_doc_name, "docstatus": 1}, pluck="name")
+    rows = []
+    for name in names:
+        doc = frappe.get_doc("Cash Receipt Voucher", name)
+        if doc.get("import_charge_type") in EXCLUDED_MISC_CHARGE_TYPES:
+            continue
+        rows.append({"import_charge_type": doc.get("import_charge_type"), "amount": doc.total_payment * -1,
+                     "document_type": "Cash Receipt Voucher", "document_name": doc.name})
+    if not rows:
+        return
+    import_doc = frappe.get_doc("ImportDoc", import_doc_name)
+    for row in rows:
+        import_doc.append("linked_misc_import_charges", row)
+    import_doc.save()
+
+
 def bulk_update_import_charges(import_doc_name):
     linked_pi = frappe.get_list("Purchase Invoice",filters={'docstatus':1,"custom_purchase_invoice_type":"Import Service Charges",
                                                                "custom_import_document":import_doc_name},fields=['name'],pluck='name',ignore_permissions=True)
@@ -932,16 +953,14 @@ def calculate_total_import_charges(import_doc_name):
 
 def get_landed_cost_item(import_doc_name,purchase_receipt_item,ignore_permissions=False):
     """
-    This function will return the appropirately landed cost item for PR/PI Item if avialable, to 
-    extract the import_related_charges from it
+    Duty and tax declared for a PR/PI item (Goods Declarations and old Import vouchers added
+    up), or None. Other landed cost vouchers on the same line carry no duty and are ignored.
     """
-    lcv_item = frappe.get_list("Landed Cost Item",filters={'purchase_receipt_item':purchase_receipt_item,'docstatus':1},fields=['name'],
-                               pluck='name',ignore_permissions=True)
-    print(f"lcv item is {lcv_item}")
-
-    if len(lcv_item) == 0:
+    rows = [r for r in get_import_tax_rows(import_doc_name) if r.purchase_receipt_item == purchase_receipt_item]
+    if not rows:
         return None
-    return frappe.get_doc("Landed Cost Item",lcv_item[0],ignore_permissions=True)
+    return frappe._dict({key: sum(r.get(key) or 0 for r in rows) for key in TAX_KEYS})
+
 
 def allocate_import_charges(import_doc_name):
     # Import Charges Will be allocated proporitanlly as per item amount
@@ -1097,6 +1116,7 @@ def update_data_in_import_doc(import_doc_name):
         update_bank_payment_vouchers(import_doc_name)
         print("Updated Bank Payment Vouchers")
         update_bank_receipt_vouchers(import_doc_name)
+        update_cash_receipt_vouchers(import_doc_name)
         print("Updated Bank Receipt Vouchers")
         calculate_total_import_charges(import_doc_name)
         print("Updated Total Import Charges")
@@ -1230,6 +1250,13 @@ def on_submit_bank_payment_voucher(doc, method):
 def on_cancel_bank_payment_voucher(doc, method):
     if doc.import_document:
         enqueue_import_doc_refresh(doc.import_document)
+
+def on_submit_cash_receipt_voucher(doc, method):
+    if doc.get("import_document"):
+        enqueue_import_doc_refresh(doc.import_document)
+
+def on_cancel_cash_receipt_voucher(doc, method):
+    on_submit_cash_receipt_voucher(doc, method)
 
 def on_submit_bank_receipt_voucher(doc, method):
     if doc.import_document:

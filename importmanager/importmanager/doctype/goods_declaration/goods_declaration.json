@@ -1,0 +1,287 @@
+{
+ "actions": [],
+ "creation": "2026-12-03 12:00:00",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "links": [],
+ "modified": "2026-12-03 12:00:00",
+ "modified_by": "Administrator",
+ "module": "Importmanager",
+ "name": "Goods Declaration",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "report": 1,
+   "export": 1,
+   "print": 1,
+   "email": 1,
+   "share": 1,
+   "submit": 1,
+   "cancel": 1,
+   "amend": 1,
+   "delete": 1
+  },
+  {
+   "role": "Accounts Manager",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "report": 1,
+   "export": 1,
+   "print": 1,
+   "email": 1,
+   "share": 1,
+   "submit": 1,
+   "cancel": 1,
+   "amend": 1,
+   "delete": 1
+  },
+  {
+   "role": "Accounts User",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "report": 1,
+   "export": 1,
+   "print": 1,
+   "email": 1,
+   "share": 1,
+   "submit": 1,
+   "cancel": 1,
+   "amend": 1
+  },
+  {
+   "role": "Purchase Manager",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "report": 1,
+   "print": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "field_order": [
+  "naming_series",
+  "import_document",
+  "company",
+  "gd_no",
+  "posting_date",
+  "cb1",
+  "gd_kind",
+  "exchange_rate",
+  "country_of_origin",
+  "gd_attachment",
+  "sb1",
+  "lines",
+  "sb2",
+  "items",
+  "sb3",
+  "total_assessed_value",
+  "total_duty",
+  "total_taxes",
+  "total_cess",
+  "cb2",
+  "total_payable",
+  "printed_total",
+  "sb4",
+  "tax_journal",
+  "variance_journal",
+  "landed_cost_voucher",
+  "amended_from"
+ ],
+ "fields": [
+  {
+   "fieldname": "naming_series",
+   "fieldtype": "Select",
+   "label": "Series",
+   "options": "GD-.YYYY.-.####",
+   "default": "GD-.YYYY.-.####",
+   "reqd": 1
+  },
+  {
+   "fieldname": "import_document",
+   "fieldtype": "Link",
+   "label": "Import Document",
+   "options": "ImportDoc",
+   "reqd": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Company",
+   "options": "Company",
+   "reqd": 1,
+   "read_only": 1,
+   "fetch_from": "import_document.company"
+  },
+  {
+   "fieldname": "gd_no",
+   "fieldtype": "Data",
+   "label": "GD Number",
+   "reqd": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "posting_date",
+   "fieldtype": "Date",
+   "label": "GD Date",
+   "reqd": 1,
+   "default": "Today",
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "cb1",
+   "fieldtype": "Column Break",
+   "label": ""
+  },
+  {
+   "fieldname": "gd_kind",
+   "fieldtype": "Select",
+   "label": "Kind",
+   "options": "Home Consumption\nInto Bond\nEx-Bond",
+   "default": "Home Consumption"
+  },
+  {
+   "fieldname": "exchange_rate",
+   "fieldtype": "Float",
+   "label": "Customs Exchange Rate",
+   "precision": "4"
+  },
+  {
+   "fieldname": "country_of_origin",
+   "fieldtype": "Link",
+   "label": "Country Of Origin",
+   "options": "Country Of Origin"
+  },
+  {
+   "fieldname": "gd_attachment",
+   "fieldtype": "Attach",
+   "label": "GD File"
+  },
+  {
+   "fieldname": "sb1",
+   "fieldtype": "Section Break",
+   "label": "HS Lines"
+  },
+  {
+   "fieldname": "lines",
+   "fieldtype": "Table",
+   "label": "HS Lines",
+   "options": "GD HS Line"
+  },
+  {
+   "fieldname": "sb2",
+   "fieldtype": "Section Break",
+   "label": "Items"
+  },
+  {
+   "fieldname": "items",
+   "fieldtype": "Table",
+   "label": "Items",
+   "options": "GD Item"
+  },
+  {
+   "fieldname": "sb3",
+   "fieldtype": "Section Break",
+   "label": "Totals"
+  },
+  {
+   "fieldname": "total_assessed_value",
+   "fieldtype": "Currency",
+   "label": "Total Assessed Value",
+   "read_only": 1
+  },
+  {
+   "fieldname": "total_duty",
+   "fieldtype": "Currency",
+   "label": "Duty Into Stock",
+   "read_only": 1
+  },
+  {
+   "fieldname": "total_taxes",
+   "fieldtype": "Currency",
+   "label": "Sales and Income Taxes",
+   "read_only": 1
+  },
+  {
+   "fieldname": "total_cess",
+   "fieldtype": "Currency",
+   "label": "Cess",
+   "read_only": 1
+  },
+  {
+   "fieldname": "cb2",
+   "fieldtype": "Column Break",
+   "label": ""
+  },
+  {
+   "fieldname": "total_payable",
+   "fieldtype": "Currency",
+   "label": "Total Payable (Lines)",
+   "read_only": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "printed_total",
+   "fieldtype": "Currency",
+   "label": "Total Payable On Printed GD"
+  },
+  {
+   "fieldname": "sb4",
+   "fieldtype": "Section Break",
+   "label": "Posted Documents"
+  },
+  {
+   "fieldname": "tax_journal",
+   "fieldtype": "Link",
+   "label": "Tax Journal",
+   "options": "Journal Entry",
+   "read_only": 1,
+   "no_copy": 1,
+   "allow_on_submit": 1
+  },
+  {
+   "fieldname": "variance_journal",
+   "fieldtype": "Link",
+   "label": "Assessment Variance Journal",
+   "options": "Journal Entry",
+   "read_only": 1,
+   "no_copy": 1,
+   "allow_on_submit": 1
+  },
+  {
+   "fieldname": "landed_cost_voucher",
+   "fieldtype": "Link",
+   "label": "Landed Cost Voucher",
+   "options": "Landed Cost Voucher",
+   "read_only": 1,
+   "no_copy": 1,
+   "allow_on_submit": 1
+  },
+  {
+   "fieldname": "amended_from",
+   "fieldtype": "Link",
+   "label": "Amended From",
+   "options": "Goods Declaration",
+   "read_only": 1,
+   "no_copy": 1,
+   "print_hide": 1
+  }
+ ],
+ "is_submittable": 1,
+ "autoname": "naming_series:",
+ "naming_rule": "By \"Naming Series\" field",
+ "track_changes": 1,
+ "title_field": "gd_no",
+ "search_fields": "gd_no,import_document"
+}

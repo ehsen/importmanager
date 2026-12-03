@@ -281,6 +281,11 @@ class CustomLandedCostVoucher(LandedCostVoucher):
 
 	def cancel_all_linked_jvs(self):
 		linked_jv = frappe.get_list("Journal Entry",filters={'custom_import_document':self.custom_import_document,'docstatus':1,'is_system_generated':1},fields=['name'],pluck='name')
+		# journals of Goods Declarations belong to them and are cancelled only with them
+		declared = set()
+		for gd in frappe.get_all("Goods Declaration", filters={'import_document':self.custom_import_document,'docstatus':1}, fields=['tax_journal','variance_journal']):
+			declared.update([gd.tax_journal, gd.variance_journal])
+		linked_jv = [name for name in linked_jv if name not in declared]
 		for item in linked_jv:
 			frappe.get_doc("Journal Entry",item).cancel()
 

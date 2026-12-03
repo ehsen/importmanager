@@ -119,6 +119,7 @@ fixtures = [
 
 # before_install = "importmanager.install.before_install"
 after_install = "importmanager.app_install_hooks.create_party_types"
+after_migrate = "importmanager.app_install_hooks.ensure_import_fields"
 
 # Uninstallation
 # ------------
@@ -194,6 +195,10 @@ doc_events = {
     "Bank Payment Voucher": {
         "on_submit": "importmanager.import_utils.on_submit_bank_payment_voucher",
         "on_cancel": "importmanager.import_utils.on_cancel_bank_payment_voucher"
+    },
+    "Cash Receipt Voucher": {
+        "on_submit": "importmanager.import_utils.on_submit_cash_receipt_voucher",
+        "on_cancel": "importmanager.import_utils.on_cancel_cash_receipt_voucher"
     },
     "Bank Receipt Voucher": {
         "on_submit": "importmanager.import_utils.on_submit_bank_receipt_voucher",
