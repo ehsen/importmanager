@@ -79,8 +79,10 @@ def _build(lcv, used_journals):
 		"exchange_rate": rates.pop() if len(rates) == 1 else 0, "migrated_from": lcv.name})
 	if not (imd.gd_no or invoice_gd):
 		notes.append("no GD number recorded: the voucher number is used")
-	# one HS line per old row, so every item keeps exactly the figures it was declared with
-	for idx, row in enumerate(lcv.items, 1):
+	# one HS line per HS code, as on the GD; the items under it keep exactly the figures they were
+	# declared with. An item with no HS code recorded anywhere stays on a line of its own.
+	groups = {}
+	for row in lcv.items:
 		line = _invoice_line(row, taken)
 		if row.receipt_document_type != "Purchase Invoice" or not line:
 			frappe.throw(f"row {row.idx} ({row.item_code}) cannot be matched to a purchase invoice line")
@@ -91,10 +93,18 @@ def _build(lcv, used_journals):
 			"rd": 0, "sales_tax": flt(row.custom_stamnt), "ast": flt(row.custom_ast), "income_tax": flt(row.custom_it),
 			"cess": flt(row.custom_cess_amount)}
 		item = frappe.db.get_value("Item", row.item_code, ["item_name", "customs_tariff_number"], as_dict=True)
-		gd.append("lines", dict(figures, hs_code=item.customs_tariff_number, customs_description=row.description and frappe.utils.strip_html(row.description)[:140]))
-		gd.append("items", dict(figures, line_no=idx, purchase_invoice=row.receipt_document, purchase_invoice_item=line,
-			item_code=row.item_code, item_name=item.item_name, qty=flt(row.qty), amount=flt(row.amount),
-			assessment_difference=flt(row.custom_base_assessment_difference)))
+		hs_code = frappe.db.get_value("Purchase Invoice Item", line, "custom_hs_code") or item.customs_tariff_number
+		if not hs_code:
+			notes.append(f"row {row.idx} ({row.item_code}): no HS code recorded, kept on its own line")
+		groups.setdefault(hs_code or ("", row.idx), []).append((row, line, item, figures))
+	for line_no, (key, members) in enumerate(groups.items(), 1):
+		hs_code = key if isinstance(key, str) else None
+		totals = {f: flt(sum(m[3][f] for m in members), 2) for f in members[0][3]}
+		gd.append("lines", dict(totals, hs_code=hs_code, customs_description=_description(hs_code, members)))
+		for row, line, item, figures in members:
+			gd.append("items", dict(figures, line_no=line_no, purchase_invoice=row.receipt_document, purchase_invoice_item=line,
+				item_code=row.item_code, item_name=item.item_name, qty=flt(row.qty), amount=flt(row.amount),
+				assessment_difference=flt(row.custom_base_assessment_difference)))
 	gd.set_totals()
 	gd.printed_total = gd.total_payable
 	gd.tax_journal = _find_journal(lcv, flt(gd.total_payable + gd.total_cess), used_journals)
@@ -103,6 +113,14 @@ def _build(lcv, used_journals):
 	elif gd.total_payable or gd.total_cess:
 		notes.append(f"NO TAX JOURNAL found for {flt(gd.total_payable + gd.total_cess)}: check this import's accounts")
 	return gd, notes
+
+
+def _description(hs_code, members):
+	"""The old vouchers hold no customs wording: one item gives its own, several take the tariff's."""
+	text = members[0][0].description
+	if len(members) > 1:
+		text = frappe.db.get_value("Customs Tariff Number", hs_code, "description") or text
+	return frappe.utils.strip_html(text or "")[:140]
 
 
 def _find_journal(lcv, amount, used):
