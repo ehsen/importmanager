@@ -197,6 +197,16 @@ class GoodsDeclaration(Document):
 
 
 @frappe.whitelist()
+def item_hs_codes(item_codes):
+	"""HS code recorded on each item master, so the declaration can point out the missing ones."""
+	frappe.has_permission("Goods Declaration", "read", throw=True)
+	codes = frappe.parse_json(item_codes) or []
+	rows = frappe.get_all("Item", filters={"name": ["in", codes or [""]]}, fields=["name", "customs_tariff_number"])
+	return {"codes": {r.name: r.customs_tariff_number for r in rows},
+		"can_read": bool(frappe.has_permission("Item", "read")), "can_edit": bool(frappe.has_permission("Item", "write"))}
+
+
+@frappe.whitelist()
 def get_import_invoice_items(import_document, exclude=None):
 	"""Lines of the submitted Import invoices of an import, with the quantity not yet declared."""
 	frappe.has_permission("ImportDoc", "read", import_document, throw=True)

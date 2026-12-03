@@ -11,7 +11,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, date_diff, flt, today
 
-from importmanager.import_utils import EXCLUDED_MISC_CHARGE_TYPES, enqueue_import_doc_refresh
+from importmanager.import_utils import EXCLUDED_MISC_CHARGE_TYPES, enqueue_import_doc_refresh, get_import_tax_rows
 from importmanager.importmanager.doctype.goods_declaration.goods_declaration import undeclared_lines
 
 SERVICE = "Import Service Charges"
@@ -207,6 +207,68 @@ def _voucher_info(doctype, name):
 	return frappe._dict()
 
 
+DECLARED = {"cd": "custom_cd", "acd": "custom_acd", "sales_tax": "custom_stamnt", "ast": "custom_ast",
+	"income_tax": "custom_it", "cess": "custom_cess_amount"}
+# taxes the business pays but that are never part of what the goods cost
+NOT_COST = ("sales_tax", "ast", "income_tax", "cess")
+
+
+def _taxes(doc, submitted):
+	"""Duty and taxes as declared on each GD, and the sales / income tax booked by the import's
+	other documents (vendor invoices, vouchers). Customs duty is part of cost; the rest is not."""
+	declarations = {}
+	for row in get_import_tax_rows(doc.name):
+		d = declarations.setdefault((row.voucher_type, row.voucher), dict.fromkeys(DECLARED, 0))
+		for key, field in DECLARED.items():
+			d[key] += flt(row.get(field))
+	for (doctype, name), d in declarations.items():
+		# rounded once, after adding: item shares carry fractions of a paisa
+		d.update({key: flt(d[key], 2) for key in DECLARED})
+		fields = ["posting_date"] + (["gd_no", "tax_journal"] if doctype == "Goods Declaration" else [])
+		info = frappe.db.get_value(doctype, name, fields, as_dict=True)
+		d.update(doctype=doctype, name=name, date=info.posting_date, gd_no=info.get("gd_no") or name,
+			journal=info.get("tax_journal"),
+			not_posted=bool(doctype == "Goods Declaration" and not info.get("tax_journal") and any(d[k] for k in DECLARED)))
+
+	accounts = {frappe.get_cached_value("Company", doc.company, f): key
+		for f, key in (("custom_sales_tax_input_account", "sales_tax"), ("custom_advance_income_tax", "income_tax"))}
+	accounts.pop(None, None)
+	# journals that owe money to Customs belong to a declaration. The declaration's own journals are
+	# already counted from its figures; any further one is shown apart and never added, because it is
+	# either a second posting or a figure missing on the GD.
+	customs = {r.name: r for r in frappe.db.sql(
+		"""select j.name, j.is_system_generated, sum(a.credit) as payable
+		from `tabJournal Entry` j join `tabJournal Entry Account` a on a.parent = j.name
+		where j.docstatus = 1 and j.custom_import_document = %s and a.account = %s and a.credit > 0 group by j.name""",
+		(doc.name, frappe.get_cached_value("Company", doc.company, "custom_default_gov_payable_account")), as_dict=True)}
+	own = set()
+	for (doctype, name), d in declarations.items():
+		if doctype == "Goods Declaration":
+			own.update(frappe.db.get_value(doctype, name, ["tax_journal", "variance_journal"]))
+		else:
+			own.update(n for n, j in customs.items() if j.is_system_generated)
+	others, unmatched = {}, {}
+	for g in (_gl(submitted, list(accounts)) if accounts else []):
+		is_journal = g.voucher_type == "Journal Entry"
+		if is_journal and g.voucher_no in own:
+			continue
+		target = unmatched if is_journal and g.voucher_no in customs else others
+		row = target.setdefault((g.voucher_type, g.voucher_no), {"doctype": g.voucher_type, "name": g.voucher_no,
+			"date": g.posting_date, "party": None, "sales_tax": 0, "income_tax": 0})
+		row[accounts[g.account]] = flt(row[accounts[g.account]] + g.debit - g.credit, 2)
+		row["party"] = row["party"] or g.party
+	for (doctype, name), row in others.items():
+		if doctype == "Purchase Invoice":
+			row["party"] = frappe.db.get_value(doctype, name, "supplier")
+	others = [r for r in others.values() if r["sales_tax"] or r["income_tax"]]
+	unmatched = [r for r in unmatched.values() if r["sales_tax"] or r["income_tax"]]
+
+	totals = {k: flt(sum(d[k] for d in declarations.values()) + sum(r.get(k, 0) for r in others), 2) for k in DECLARED}
+	return {"declarations": sorted(declarations.values(), key=lambda d: str(d["date"])), "others": others, "unmatched": unmatched,
+		"totals": totals, "duty": flt(sum(d["cd"] + d["acd"] for d in declarations.values()), 2),
+		"total": flt(sum(totals[k] for k in NOT_COST), 2)}
+
+
 @frappe.whitelist()
 def import_sheet(import_document):
 	doc = frappe.get_doc("ImportDoc", import_document)
@@ -284,8 +346,7 @@ def import_sheet(import_document):
 			info = _voucher_info(doctype, name)
 			other_rows.append({"date": info.posting_date, "what": info.get("import_charge_type") or info.remarks or _(doctype),
 				"amount": info.amount, "doctype": doctype, "name": name})
-	tax_accounts = [frappe.get_cached_value("Company", doc.company, f) for f in ("custom_sales_tax_input_account", "custom_advance_income_tax")]
-	taxes = flt(sum(g.debit - g.credit for g in _gl(submitted, tax_accounts)), 2) if any(tax_accounts) else 0
+	tax = _taxes(doc, submitted)
 
 	drafts = []
 	for doctype, name in figures.drafts:
@@ -329,7 +390,8 @@ def import_sheet(import_document):
 			"gd_no": doc.gd_no, "bl_no": doc.bl_no},
 		"lc": lc, "stage": stage, "next_step": next_step, "warning": warning,
 		"figures": {"total": figures.total, "in_stock": figures.in_stock, "waiting": figures.waiting, "margin": figures.margin,
-			"qty": figures.qty, "taxes": taxes},
+			"qty": figures.qty, "taxes": tax["total"], "with_taxes": flt(figures.total + tax["total"], 2)},
+		"tax": tax,
 		"goods": goods_rows, "charges": charge_rows, "other": other_rows, "drafts": drafts, "ledger": ledger,
 		"invoices": service, "advances": advances, "summary": list(summary.values()), "items": items,
 		"declarations": figures.declarations,

@@ -13,9 +13,11 @@ It is safe to run again: vouchers already brought over are skipped.
 """
 
 import frappe
+from frappe import _
 from frappe.utils import flt
 
 from importmanager.import_utils import get_import_tax_rows
+from importmanager.importmanager.doctype.goods_declaration.goods_declaration import AMOUNT_FIELDS
 
 SUMS = ("custom_cd", "custom_acd", "custom_cess_amount", "custom_stamnt", "custom_ast", "custom_it",
 	"custom_base_assessed_value", "custom_base_assessment_difference")
@@ -107,7 +109,9 @@ def _build(lcv, used_journals):
 				assessment_difference=flt(row.custom_base_assessment_difference)))
 	gd.set_totals()
 	gd.printed_total = gd.total_payable
-	gd.tax_journal = _find_journal(lcv, flt(gd.total_payable + gd.total_cess), used_journals)
+	# cess has its own challan, so a journal may carry it or leave it out
+	gd.tax_journal = _find_journal(lcv, flt(gd.total_payable + gd.total_cess), used_journals) \
+		or _find_journal(lcv, flt(gd.total_payable), used_journals)
 	if gd.tax_journal:
 		used_journals.add(gd.tax_journal)
 	elif gd.total_payable or gd.total_cess:
@@ -123,19 +127,61 @@ def _description(hs_code, members):
 	return frappe.utils.strip_html(text or "")[:140]
 
 
+@frappe.whitelist(methods=["POST"])
+def regroup(name):
+	"""Re-read HS codes for a migrated declaration, after they were filled in on the items.
+	Only the HS lines are rebuilt: every item keeps its figures and nothing is posted."""
+	gd = frappe.get_doc("Goods Declaration", name)
+	gd.check_permission("submit")
+	if not gd.migrated_from or gd.docstatus != 1:
+		frappe.throw(_("Only a declaration brought over from an old voucher is regrouped; cancel and amend others."))
+	old = {line.idx: line for line in gd.lines}
+	groups = {}
+	for row in gd.items:
+		line = old.get(row.line_no)
+		hs_code = (line and line.hs_code) \
+			or frappe.db.get_value("Purchase Invoice Item", row.purchase_invoice_item, "custom_hs_code") \
+			or frappe.db.get_value("Item", row.item_code, "customs_tariff_number")
+		groups.setdefault(hs_code or ("", row.idx), []).append((row, line))
+	if len(groups) == len(gd.lines) and all((k if isinstance(k, str) else None) == m[0][1].hs_code for k, m in groups.items()):
+		return False
+	before = _tax_totals(gd.import_document)
+	frappe.db.delete("GD HS Line", {"parenttype": gd.doctype, "parent": gd.name})
+	gd.set("lines", [])
+	for line_no, (key, members) in enumerate(groups.items(), 1):
+		hs_code = key if isinstance(key, str) else None
+		kept = next((line for _row, line in members if line and line.hs_code == hs_code), None)
+		values = {f: flt(sum(flt(row.get(f)) for row, _line in members), 2) for f in AMOUNT_FIELDS}
+		description = kept.customs_description if kept and hs_code else _description(hs_code,
+			[(frappe._dict(description=line and line.customs_description or row.item_name),) for row, line in members])
+		child = gd.append("lines", dict(values, hs_code=hs_code, customs_description=description, docstatus=1))
+		child.idx = line_no
+		child.set_new_name()
+		child.db_insert()
+		for row, _line in members:
+			row.db_set("line_no", line_no, update_modified=False)
+	if _tax_totals(gd.import_document) != before:
+		frappe.db.rollback()
+		frappe.throw(_("The declared figures would change; nothing was saved."))
+	gd.db_set("modified", frappe.utils.now(), update_modified=False)
+	gd.add_comment("Info", _("HS lines regrouped from the item HS codes. Nothing was posted."))
+	return True
+
+
 def _find_journal(lcv, amount, used):
-	"""The system journal of this import whose total is the voucher's duty and taxes."""
+	"""The customs journal of this import whose total is the voucher's duty and taxes: the system's
+	own if there is one, else one entered by hand."""
 	if not amount:
 		return None
 	payable = frappe.get_cached_value("Company", lcv.company, "custom_default_gov_payable_account")
 	rows = frappe.db.sql(
-		"""select j.name, j.posting_date from `tabJournal Entry` j
-		where j.docstatus = 1 and j.is_system_generated = 1 and j.custom_import_document = %(imd)s
+		"""select j.name, j.posting_date, j.is_system_generated from `tabJournal Entry` j
+		where j.docstatus = 1 and j.custom_import_document = %(imd)s
 		and abs(j.total_debit - %(amount)s) <= 10
 		and exists (select 1 from `tabJournal Entry Account` a where a.parent = j.name and a.account = %(payable)s and a.credit > 0)""",
 		{"imd": lcv.custom_import_document, "amount": amount, "payable": payable}, as_dict=True)
 	rows = [r for r in rows if r.name not in used]
-	rows.sort(key=lambda r: r.posting_date != lcv.posting_date)
+	rows.sort(key=lambda r: (not r.is_system_generated, r.posting_date != lcv.posting_date))
 	return rows[0].name if rows else None
 
 
