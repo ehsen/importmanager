@@ -12,6 +12,7 @@ from frappe import _
 from frappe.utils import cint, date_diff, flt, today
 
 from importmanager.import_utils import EXCLUDED_MISC_CHARGE_TYPES, enqueue_import_doc_refresh
+from importmanager.importmanager.doctype.goods_declaration.goods_declaration import undeclared_lines
 
 SERVICE = "Import Service Charges"
 GOODS = "Import"
@@ -131,7 +132,7 @@ def _stage(doc, figures):
 @frappe.whitelist()
 def import_board(show="Open"):
 	frappe.has_permission("ImportDoc", "read", throw=True)
-	fields = ["name", "date", "supplier", "company", "lc_no", "gd_no", "bl_no", "status"]
+	fields = ["name", "date", "supplier", "company", "lc_no", "gd_no", "bl_no", "status", "paid_by", "reference"]
 	if frappe.db.has_column("ImportDoc", "workflow_state"):
 		fields.append("workflow_state")
 	docs = frappe.get_list("ImportDoc", fields=fields, order_by="date desc", limit_page_length=0)
@@ -149,7 +150,8 @@ def import_board(show="Open"):
 		items = frappe.db.sql("select distinct item_name from `tabPurchase Invoice Item` where parent in %s limit 3",
 			(tuple([i.name for i in figures.goods] or [""]),))
 		rows.append({
-			"name": doc.name, "paid_by": "LC" if lc else "Other", "supplier": doc.supplier,
+			"name": doc.name, "reference": doc.reference or doc.lc_no, "paid_by": doc.paid_by or ("Letter Of Credit" if lc else ""),
+			"supplier": doc.supplier,
 			"goods": ", ".join(r[0] for r in items), "qty": figures.qty,
 			"currency": lc.currency_code if lc else None, "foreign_amount": lc.lc_amount if lc else None,
 			"stage": stage, "next_step": next_step, "total": figures.total, "waiting": figures.waiting,
@@ -323,7 +325,7 @@ def import_sheet(import_document):
 			where p.name in %s order by p.posting_date, i.idx""", (tuple(goods_names),), as_dict=True)
 
 	return {
-		"doc": {"name": doc.name, "date": doc.date, "supplier": doc.supplier, "company": doc.company, "lc_no": doc.lc_no,
+		"doc": {"name": doc.name, "reference": doc.reference or doc.lc_no, "paid_by": doc.paid_by, "date": doc.date, "supplier": doc.supplier, "company": doc.company, "lc_no": doc.lc_no,
 			"gd_no": doc.gd_no, "bl_no": doc.bl_no},
 		"lc": lc, "stage": stage, "next_step": next_step, "warning": warning,
 		"figures": {"total": figures.total, "in_stock": figures.in_stock, "waiting": figures.waiting, "margin": figures.margin,
@@ -331,20 +333,35 @@ def import_sheet(import_document):
 		"goods": goods_rows, "charges": charge_rows, "other": other_rows, "drafts": drafts, "ledger": ledger,
 		"invoices": service, "advances": advances, "summary": list(summary.values()), "items": items,
 		"declarations": figures.declarations,
+		# declarations typed the old way, as "Import" landed cost vouchers
+		"old_declarations": frappe.get_all("Landed Cost Voucher",
+			filters={"custom_import_document": doc.name, "docstatus": 1, "custom_landed_cost_voucher_type": "Import"},
+			fields=["name", "posting_date"], order_by="posting_date"),
+		"to_declare": len(undeclared_lines(doc.name)),
 	}
 
 
 # ---------------------------------------------------------------- writing
+PAID_BY = ("Letter Of Credit", "Wire Transfer", "Other")
+
+
 @frappe.whitelist(methods=["POST"])
-def create_import(reference, supplier, company, date=None, lc_no=None, bl_no=None):
-	reference = (reference or "").strip()
-	if not reference:
-		frappe.throw(_("Enter the LC, contract or transfer reference."))
-	if frappe.db.exists("ImportDoc", reference):
-		frappe.throw(_("Import {0} already exists.").format(reference))
+def create_import(supplier, company, paid_by, date=None, reference=None, bl_no=None):
+	"""A new import under our own number; the bank's or supplier's number is the reference."""
+	reference = (reference or "").strip() or None
+	if paid_by not in PAID_BY:
+		frappe.throw(_("Choose how the import is paid."))
+	if paid_by == "Letter Of Credit" and not reference:
+		frappe.throw(_("Enter the LC number."))
+	if reference:
+		used = frappe.db.get_value("ImportDoc", {"reference": reference}) \
+			or frappe.db.get_value("ImportDoc", {"lc_no": reference}) or frappe.db.exists("ImportDoc", reference)
+		if used:
+			frappe.throw(_("Reference {0} already belongs to import {1}.").format(reference, used))
 	doc = frappe.new_doc("ImportDoc")
-	doc.update({"supplier": supplier, "company": company, "date": date or today(), "lc_no": lc_no or None, "bl_no": bl_no})
-	doc.insert(set_name=reference)
+	doc.update({"supplier": supplier, "company": company, "date": date or today(), "paid_by": paid_by,
+		"reference": reference, "lc_no": reference if paid_by == "Letter Of Credit" else None, "bl_no": bl_no})
+	doc.insert()
 	return doc.name
 
 

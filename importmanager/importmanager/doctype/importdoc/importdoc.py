@@ -3,11 +3,21 @@
 
 import frappe
 from frappe.model.document import Document
+from frappe.model.naming import make_autoname
 from importmanager.import_utils import update_data_in_import_doc
 from importmanager.importmanager.controllers.charge_allocation_controller import create_charge_allocation_entry
 from erpnext.accounts.utils import get_fiscal_year
 
 class ImportDoc(Document):
+	def autoname(self):
+		"""Our own number, IMP-<fiscal year start>-001. The LC, contract or transfer
+		number is kept in "reference"; imports created earlier keep their names."""
+		try:
+			year = get_fiscal_year(self.date, company=self.company, as_dict=True).year_start_date
+		except Exception:
+			frappe.throw("The import date does not fall in any fiscal year")
+		self.name = make_autoname(f"IMP-{year:%y}-.###")
+
 	"""
 	def autoname(self):
 		if self.linked_purchase_order:

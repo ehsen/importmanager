@@ -199,11 +199,21 @@ def get_import_invoice_items(import_document, exclude=None):
 	"""Lines of the submitted Import invoices of an import, with the quantity not yet declared."""
 	frappe.has_permission("ImportDoc", "read", import_document, throw=True)
 	frappe.has_permission("Goods Declaration", "create", throw=True)
+	return _invoice_lines(import_document, exclude)
+
+
+def undeclared_lines(import_document):
+	return [row for row in _invoice_lines(import_document) if row.pending_qty > 0]
+
+
+def _invoice_lines(import_document, exclude=None):
 	return frappe.db.sql(
 		"""select p.name as purchase_invoice, i.name as purchase_invoice_item, i.item_code, i.item_name,
 			i.uom, i.qty, i.base_net_amount as amount, it.customs_tariff_number as hs_code,
-			i.qty - ifnull((select sum(g.qty) from `tabGD Item` g join `tabGoods Declaration` d on d.name = g.parent
-				where d.docstatus = 1 and d.name != %(exclude)s and g.purchase_invoice_item = i.name), 0) as pending_qty
+			if(exists(select 1 from `tabLanded Cost Item` l join `tabLanded Cost Voucher` v on v.name = l.parent
+					where v.docstatus = 1 and v.custom_landed_cost_voucher_type = 'Import' and l.purchase_receipt_item = i.name),
+				0, i.qty - ifnull((select sum(g.qty) from `tabGD Item` g join `tabGoods Declaration` d on d.name = g.parent
+					where d.docstatus = 1 and d.name != %(exclude)s and g.purchase_invoice_item = i.name), 0)) as pending_qty
 		from `tabPurchase Invoice Item` i join `tabPurchase Invoice` p on p.name = i.parent
 		left join `tabItem` it on it.name = i.item_code
 		where p.docstatus = 1 and p.custom_purchase_invoice_type = 'Import' and p.custom_import_document = %(imd)s
