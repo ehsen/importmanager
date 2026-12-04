@@ -126,8 +126,8 @@ def _stage(doc, figures):
 	if figures.has_gd:
 		return "Clearing", "Close import"
 	if figures.goods:
-		return "Goods invoice", "Enter GD"
-	return "Started", "Goods invoice"
+		return "Commercial invoice", "Enter GD"
+	return "Started", "Commercial invoice"
 
 
 @frappe.whitelist()
@@ -317,7 +317,7 @@ def _describer(doc, figures):
 			elif name in declared:
 				what = _("Customs duty (GD {0})").format(declared[name])
 			elif name in goods:
-				what = _("Goods invoice")
+				what = _("Commercial invoice")
 			elif _charge_type(doctype, name):
 				what = _charge_type(doctype, name)
 			elif name in customs:
@@ -351,15 +351,15 @@ def import_sheet(import_document):
 		lc = frappe.db.get_value("Letter Of Credit", doc.lc_no,
 			["name", "currency_code", "lc_amount", "exchange_rate", "issuing_bank", "expiry_date", "payment_bank_account"], as_dict=True)
 
-	# cost rows: goods invoices, then what each other voucher put on the charges account
-	goods_rows = [{"date": i.posting_date, "what": _("Goods invoice"), "party": i.supplier, "ref": i.bill_no,
+	# cost rows: commercial invoices, then what each other voucher put on the charges account
+	goods_rows = [{"date": i.posting_date, "what": _("Commercial invoice"), "party": i.supplier, "ref": i.bill_no,
 		"amount": i.base_net_total if i.update_stock else 0, "doctype": "Purchase Invoice", "name": i.name,
 		"status": "Submitted"} for i in figures.goods]
 	gl = _gl(submitted, [unallocated])
 	goods_names = [i.name for i in figures.goods]
 	per_voucher = {}
 	for g in gl:
-		# a goods invoice's credits here are landed cost moving into stock, not a reduction of cost
+		# a commercial invoice's credits here are landed cost moving into stock, not a reduction of cost
 		if g.voucher_type == "Purchase Invoice" and g.voucher_no in goods_names:
 			g = frappe._dict(g, credit=0)
 			if not g.debit:
@@ -381,7 +381,7 @@ def import_sheet(import_document):
 			continue
 		if doctype == "Purchase Invoice":
 			inv = by_invoice.get(name)
-			what, party, ref = inv.charge_type or (_("Charges on goods invoice") if inv.kind == GOODS else _("Vendor invoice")), inv.supplier, inv.bill_no
+			what, party, ref = inv.charge_type or (_("Charges on commercial invoice") if inv.kind == GOODS else _("Vendor invoice")), inv.supplier, inv.bill_no
 			items = frappe.get_all("Purchase Invoice Item", filters={"parent": name, "expense_account": unallocated},
 				fields=["item_name", "base_net_amount"])
 			for item in items:
@@ -405,7 +405,7 @@ def import_sheet(import_document):
 	for doctype, name in figures.drafts:
 		if doctype == "Purchase Invoice":
 			inv = by_invoice[name]
-			drafts.append({"date": inv.posting_date, "what": inv.charge_type or _("Goods invoice"), "party": inv.supplier,
+			drafts.append({"date": inv.posting_date, "what": inv.charge_type or _("Commercial invoice"), "party": inv.supplier,
 				"amount": inv.base_grand_total, "doctype": doctype, "name": name, "status": "Draft"})
 		elif doctype == "Goods Declaration":
 			d = [x for x in figures.declarations if x.name == name][0]
@@ -422,7 +422,7 @@ def import_sheet(import_document):
 		balance = flt(balance + g.debit - g.credit, 2)
 		what, note = describe(g.voucher_type, g.voucher_no)
 		if g.voucher_no in {i.name for i in figures.goods}:
-			what = _("Landed cost moved into stock") if g.credit else _("Charges on goods invoice")
+			what = _("Landed cost moved into stock") if g.credit else _("Charges on commercial invoice")
 		party = g.party
 		if not party and g.voucher_type == "Purchase Invoice":
 			party = by_invoice[g.voucher_no].supplier
@@ -459,6 +459,8 @@ def import_sheet(import_document):
 		"supplier": _supplier_position(doc, figures, submitted),
 		"goods": goods_rows, "charges": charge_rows, "drafts": drafts, "ledger": ledger,
 		"invoices": service, "advances": advances, "summary": list(summary.values()), "items": items,
+		"direct": _direct_rows(doc, docs),
+		"first_steps": {d: _first_step(d) for d in _direct_doctypes()},
 		"declarations": figures.declarations,
 		# declarations typed the old way, as "Import" landed cost vouchers
 		"old_declarations": frappe.db.sql(
@@ -579,7 +581,7 @@ def attach_invoice(import_document, invoice):
 
 # ---------------------------------------------------------------- letter of credit
 # The user never opens a Letter Of Credit or a journal: the LC terms are typed on the import,
-# the goods invoice moves to the bank by itself, and paying the bank is one box on the sheet.
+# the commercial invoice moves to the bank by itself, and paying the bank is one box on the sheet.
 TRANSFER_REMARK = "Transferred to LC Outstanding: the bank pays the supplier"
 LC_FIELDS = ("lc_amount", "currency_code", "exchange_rate", "bank_account", "expiry_date")
 
@@ -636,7 +638,7 @@ def save_lc(import_document, terms):
 		values["reference"] = number
 	doc.db_set(values)
 	name = _write_lc(doc, terms)
-	# a goods invoice entered before the LC was known now moves to the bank
+	# a commercial invoice entered before the LC was known now moves to the bank
 	for invoice in frappe.get_all("Purchase Invoice", filters={"custom_import_document": doc.name, "docstatus": 1,
 			"custom_purchase_invoice_type": "Import", "outstanding_amount": [">=", 1]}, pluck="name"):
 		move_invoice_to_lc(invoice)
@@ -680,7 +682,7 @@ def _pay_margin(doc, amount, bank_account, date):
 
 
 def move_invoice_to_lc(invoice):
-	"""On a letter of credit the bank, not the supplier, is who we owe: the goods invoice is moved
+	"""On a letter of credit the bank, not the supplier, is who we owe: the commercial invoice is moved
 	to LC Outstanding as soon as it is submitted. Returns the journal, if one was needed."""
 	pi = frappe.db.get_value("Purchase Invoice", invoice, ["name", "docstatus", "custom_purchase_invoice_type",
 		"custom_import_document", "outstanding_amount", "conversion_rate", "credit_to", "supplier", "posting_date",
@@ -783,7 +785,7 @@ def _supplier_position(doc, figures, submitted):
 @frappe.whitelist(methods=["POST"])
 def pay_supplier(import_document, date, bank_account, amount, paid=None, reference=None):
 	"""Money sent to the supplier: "amount" in the supplier's currency, "paid" what our bank debited.
-	It settles the import's unpaid goods invoices; anything beyond them stays as an advance. ERPNext
+	It settles the import's unpaid commercial invoices; anything beyond them stays as an advance. ERPNext
 	books the exchange difference against the invoice rate."""
 	doc = _open_import(import_document)
 	frappe.has_permission("Payment Entry", "submit", throw=True)
@@ -829,7 +831,7 @@ def pay_supplier(import_document, date, bank_account, amount, paid=None, referen
 
 
 def apply_import_advances(pi, method=None):
-	"""A goods invoice takes up what was already paid ahead to the supplier on its import."""
+	"""A commercial invoice takes up what was already paid ahead to the supplier on its import."""
 	if pi.custom_purchase_invoice_type != "Import" or not pi.custom_import_document or pi.is_return:
 		return
 	ours = set(frappe.get_all("Payment Entry", filters={"custom_import_document": pi.custom_import_document, "docstatus": 1,
@@ -915,16 +917,115 @@ def make_invoice_payment(import_document, invoices):
 	return out
 
 
+# ---------------------------------------------------------------- money without an invoice
+def _direct_doctypes():
+	return VOUCHERS + ("Payment Entry",)
+
+
+def _first_step(doctype):
+	"""What the user can do to a document of this type right after saving it: the first
+	action of its workflow, plain Submit without one, or nothing if their role has neither."""
+	from frappe.model.workflow import get_workflow_name
+
+	name = get_workflow_name(doctype)
+	if not name:
+		return "Submit" if frappe.has_permission(doctype, "submit") else None
+	workflow = frappe.get_cached_doc("Workflow", name)
+	first, roles = workflow.states[0].state, frappe.get_roles()
+	return next((t.action for t in workflow.transitions if t.state == first and t.allowed in roles), None)
+
+
+def _row_steps(doc):
+	"""(actions this user may take on a saved, unsubmitted document, roles it is waiting for)."""
+	from frappe.model.workflow import get_workflow, get_workflow_name, get_transitions, has_approval_access
+
+	if doc.docstatus != 0:
+		return [], []
+	if not get_workflow_name(doc.doctype):
+		return (["Submit"], []) if doc.has_permission("submit") else ([], [])
+	workflow = get_workflow(doc.doctype)
+	state = doc.get(workflow.workflow_state_field)
+	if not state:
+		return [], []
+	cancelled = {s.state for s in workflow.states if str(s.doc_status) == "2"}
+	actions = [t.action for t in get_transitions(doc, workflow)
+		if t.next_state not in cancelled and has_approval_access(frappe.session.user, doc, t)]
+	waiting = sorted({t.allowed for t in workflow.transitions if t.state == state and t.next_state not in cancelled})
+	return list(dict.fromkeys(actions)), [] if actions else waiting
+
+
+def _direct_rows(doc, docs):
+	"""The vouchers and vendor advances of an import, one line each, with their next step."""
+	rows = []
+	for doctype, name, _docstatus in docs:
+		if doctype not in _direct_doctypes() or not frappe.has_permission(doctype, "read", name):
+			continue
+		d = frappe.get_doc(doctype, name)
+		if doctype == "Payment Entry":
+			# a payment made against an invoice belongs with that invoice; money still unapplied does not
+			if d.party_type != "Supplier" or (d.references and not flt(d.unallocated_amount)):
+				continue
+			incoming = d.payment_type == "Receive"
+			row = {"account": d.paid_to if incoming else d.paid_from, "method": d.mode_of_payment, "charge": ADVANCE,
+				"party": d.party, "description": d.remarks if d.custom_remarks else "", "reference": d.reference_no,
+				"amount": d.base_paid_amount}
+		else:
+			bank = doctype.startswith("Bank")
+			incoming = doctype.endswith("Receipt Voucher")
+			party = d.get("party") or d.get("paid_to") or d.get("received_from_import_vendor") or d.get("received_from")
+			row = {"account": d.get("gl_bank_account") if bank else d.voucher_account, "method": d.get("instrument_type") if bank else None,
+				"charge": d.get("import_charge_type"), "party": party, "description": d.get("remarks"),
+				"reference": d.get("cheque_number"), "amount": d.get("total_payment")}
+		actions, waiting = _row_steps(d)
+		row.update(doctype=doctype, name=name, docstatus=d.docstatus, date=d.posting_date,
+			direction="in" if incoming else "out", status=d.get("workflow_state") or ("Submitted" if d.docstatus else "Draft"),
+			actions=actions, waiting=waiting)
+		rows.append(row)
+	return sorted(rows, key=lambda r: (str(r["date"]), r["name"]))
+
+
+@frappe.whitelist(methods=["POST"])
+def expense_row_action(import_document, doctype, name, action):
+	"""Submit one saved line from the import, or move it one step along its workflow."""
+	from frappe.model.workflow import get_workflow_name
+
+	imd = _open_import(import_document)
+	if doctype not in _direct_doctypes():
+		frappe.throw(_("{0} cannot be submitted from here.").format(doctype))
+	doc = frappe.get_doc(doctype, name)
+	doc.check_permission("read")
+	if doc.get(LINKS[doctype]) != imd.name:
+		frappe.throw(_("{0} does not belong to this import.").format(name))
+	if doc.docstatus != 0:
+		frappe.throw(_("{0} is already submitted or cancelled.").format(name))
+	return _apply_step(doc, action, get_workflow_name(doctype))
+
+
+def _apply_step(doc, action, workflow):
+	if workflow:
+		from frappe.model.workflow import apply_workflow
+		doc = apply_workflow(doc.as_json(), action)
+	elif action == "Submit":
+		doc.submit()
+	else:
+		frappe.throw(_("{0} is not an action of {1}.").format(action, doc.doctype))
+	return {"doctype": doc.doctype, "name": doc.name, "docstatus": doc.docstatus,
+		"status": doc.get("workflow_state") or ("Submitted" if doc.docstatus else "Draft")}
+
+
 def _voucher_key(row):
 	return (row.get("date"), row.get("direction"), row.get("account"), row.get("method") or "", row.get("charge"),
 		row.get("party") or "", row.get("reference") or "")
 
 
 @frappe.whitelist(methods=["POST"])
-def save_expense_rows(import_document, rows):
-	"""Draft vouchers for money paid or received without an invoice. One voucher has one
-	charge type, so rows sharing date, account, method, charge, party and reference
-	become one voucher. Nothing is submitted."""
+def save_expense_rows(import_document, rows, submit=0):
+	"""Vouchers for money paid or received without an invoice. One voucher has one charge
+	type, so rows sharing date, account, method, charge, party and reference become one
+	voucher. They stay drafts unless `submit` asks for each one's first step as well
+	(submit, or send into its workflow); if that step fails, nothing is saved."""
+	from frappe.model.workflow import get_workflow_name
+
 	doc = _open_import(import_document)
 	rows = [frappe._dict(r) for r in frappe.parse_json(rows) if flt(r.get("amount"))]
 	if not rows:
@@ -935,7 +1036,17 @@ def save_expense_rows(import_document, rows):
 		if flt(row.amount) <= 0 or not row.account or not row.date or row.direction not in ("out", "in") or not row.charge:
 			frappe.throw(_("Row {0}: date, in or out, account, charge and a positive amount are needed.").format(i))
 		groups.setdefault(_voucher_key(row), []).append(row)
-	return [_make_voucher(doc, group) for group in groups.values()]
+	made = []
+	for group in groups.values():
+		voucher = _make_voucher(doc, group)
+		if cint(submit):
+			action = _first_step(voucher["doctype"])
+			if not action:
+				frappe.throw(_("Your role cannot submit a {0}. Save the line and ask an approver.").format(_(voucher["doctype"])))
+			voucher.update(_apply_step(frappe.get_doc(voucher["doctype"], voucher["name"]), action,
+				get_workflow_name(voucher["doctype"])))
+		made.append(voucher)
+	return made
 
 
 def _make_voucher(imd, rows):
@@ -995,12 +1106,19 @@ def _make_advance(imd, row, amount, bank, incoming):
 	if not row.party or not frappe.db.exists("Supplier", row.party):
 		frappe.throw(_("Row {0}: choose the vendor for an advance.").format(row.idx))
 	party_account = get_party_account("Supplier", row.party, imd.company)
+	currency, cash_currency = (frappe.get_cached_value("Account", a, "account_currency") for a in (party_account, row.account))
+	if currency != cash_currency:
+		# one amount cannot be both: posted as typed, it would land on the supplier as foreign currency
+		frappe.throw(_("Row {0}: {1} is owed in {2}, so an advance needs both the {3} paid and the {2} amount. Enter it with Pay Supplier, or as a Payment Entry naming this import.").format(
+			row.idx, row.party, currency, cash_currency))
 	entry = frappe.new_doc("Payment Entry")
 	entry.update({"payment_type": "Receive" if incoming else "Pay", "company": imd.company, "posting_date": row.date,
 		"party_type": "Supplier", "party": row.party, "paid_amount": amount, "received_amount": amount,
 		"paid_from": party_account if incoming else row.account, "paid_to": row.account if incoming else party_account,
 		"mode_of_payment": row.method or None, "custom_import_document": imd.name,
 		"reference_no": row.reference or (imd.name if bank else None), "reference_date": row.date})
+	if row.description:
+		entry.update({"custom_remarks": 1, "remarks": row.description})
 	entry.setup_party_account_field()
 	entry.set_missing_values()
 	entry.insert()
