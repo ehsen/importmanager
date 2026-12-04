@@ -499,33 +499,41 @@ def import_requisitions(doctype, txt, searchfield, start, page_len, filters):
 
 
 @frappe.whitelist(methods=["POST"])
-def create_import(supplier, company, paid_by, material_request=None, date=None, reference=None, bl_no=None,
-		lc_amount=None, currency_code=None, exchange_rate=None, bank_account=None, expiry_date=None, margin=None):
-	"""A new import under our own number; the bank's or supplier's number is the reference."""
+def create_import(supplier, company, material_request=None, paid_by=None, date=None, reference=None, bl_no=None):
+	"""A new import under our own number. How it will be paid, the LC and its bank are usually not
+	known yet: they are filled in later, on the import."""
 	reference = (reference or "").strip() or None
-	if paid_by not in PAID_BY:
+	paid_by = paid_by or None
+	if paid_by and paid_by not in PAID_BY:
 		frappe.throw(_("Choose how the import is paid."))
-	if paid_by == "Letter Of Credit" and not reference:
-		frappe.throw(_("Enter the LC number."))
 	if reference:
-		used = frappe.db.get_value("ImportDoc", {"reference": reference}) \
-			or frappe.db.get_value("ImportDoc", {"lc_no": reference}) or frappe.db.exists("ImportDoc", reference)
-		if used:
-			frappe.throw(_("Reference {0} already belongs to import {1}.").format(reference, used))
+		_check_number_free(reference)
 	doc = frappe.new_doc("ImportDoc")
 	doc.update({"supplier": supplier, "company": company, "date": date or today(), "paid_by": paid_by,
-		"material_request": material_request, "reference": reference,
-		"lc_no": reference if paid_by == "Letter Of Credit" else None, "bl_no": bl_no})
-	terms = {"lc_amount": lc_amount, "currency_code": currency_code, "exchange_rate": exchange_rate,
-		"bank_account": bank_account, "expiry_date": expiry_date}
-	if paid_by == "Letter Of Credit":
-		_check_lc_terms(terms)
+		"material_request": material_request, "reference": reference, "bl_no": bl_no})
 	doc.insert()
-	if paid_by == "Letter Of Credit":
-		_write_lc(doc, terms)
-		if flt(margin) > 0:
-			_pay_margin(doc, flt(margin), bank_account, doc.date)
 	return doc.name
+
+
+def _check_number_free(number, import_document=None):
+	"""An LC or contract number belongs to one import only."""
+	for field in ("reference", "lc_no", "name"):
+		used = next((n for n in frappe.get_all("ImportDoc", filters={field: number}, pluck="name") if n != import_document), None)
+		if used:
+			frappe.throw(_("Number {0} already belongs to import {1}.").format(number, used))
+
+
+@frappe.whitelist(methods=["POST"])
+def set_paid_by(import_document, paid_by=None):
+	"""How the import is paid, when it becomes known or changes before any LC is recorded."""
+	doc = _open_import(import_document)
+	if paid_by and paid_by not in PAID_BY:
+		frappe.throw(_("Choose how the import is paid."))
+	if doc.lc_no and frappe.db.exists("Letter Of Credit", doc.lc_no):
+		frappe.throw(_("A letter of credit is recorded on this import; it stays paid by letter of credit."))
+	if paid_by == "Letter Of Credit":
+		frappe.throw(_("Enter the LC under LC Details; that marks the import as paid by letter of credit."))
+	doc.db_set("paid_by", paid_by or None)
 
 
 def _open_import(import_document):
@@ -600,8 +608,6 @@ def _write_lc(doc, terms):
 		lc.db_set(values)
 		lc.add_comment("Info", _("LC terms changed from import {0}").format(doc.name))
 		return lc.name
-	if not doc.lc_no:
-		doc.db_set("lc_no", doc.reference)
 	lc = frappe.new_doc("Letter Of Credit")
 	lc.update(dict(values, import_document=doc.name, lc_no=doc.lc_no, issuing_date=doc.date, effective_date=doc.date,
 		applicant=doc.company, benificiary=doc.supplier, payment_terms="Sight Payment", status="Active"))
@@ -616,11 +622,24 @@ def _write_lc(doc, terms):
 def save_lc(import_document, terms):
 	doc = _open_import(import_document)
 	terms = frappe._dict(frappe.parse_json(terms))
-	if not doc.reference and not doc.lc_no:
-		doc.db_set("reference", terms.get("lc_no"))
-	if not (doc.lc_no or doc.reference):
+	recorded = doc.lc_no if doc.lc_no and frappe.db.exists("Letter Of Credit", doc.lc_no) else None
+	number = recorded or (terms.get("lc_no") or "").strip()
+	if not number:
 		frappe.throw(_("Enter the LC number."))
+	if not recorded:
+		_check_number_free(number, doc.name)
+		if frappe.db.exists("Letter Of Credit", number):
+			frappe.throw(_("Letter of credit {0} is already recorded.").format(number))
+	_check_lc_terms(terms)
+	values = {"lc_no": number, "paid_by": "Letter Of Credit"}
+	if not doc.reference:
+		values["reference"] = number
+	doc.db_set(values)
 	name = _write_lc(doc, terms)
+	# a goods invoice entered before the LC was known now moves to the bank
+	for invoice in frappe.get_all("Purchase Invoice", filters={"custom_import_document": doc.name, "docstatus": 1,
+			"custom_purchase_invoice_type": "Import", "outstanding_amount": [">=", 1]}, pluck="name"):
+		move_invoice_to_lc(invoice)
 	if flt(terms.get("margin")) > 0:
 		_pay_margin(doc, flt(terms.margin), terms.bank_account, today())
 	return name
@@ -803,15 +822,15 @@ def pay_supplier(import_document, date, bank_account, amount, paid=None, referen
 	entry.set_missing_values()
 	entry.insert()
 	entry.submit()
+	if not doc.paid_by:
+		doc.db_set("paid_by", "Wire Transfer")
 	enqueue_import_doc_refresh(doc.name)
 	return entry.name
 
 
 def apply_import_advances(pi, method=None):
-	"""A goods invoice of a wire-transfer import takes up what was already paid ahead on that import."""
+	"""A goods invoice takes up what was already paid ahead to the supplier on its import."""
 	if pi.custom_purchase_invoice_type != "Import" or not pi.custom_import_document or pi.is_return:
-		return
-	if frappe.db.get_value("ImportDoc", pi.custom_import_document, "paid_by") == "Letter Of Credit":
 		return
 	ours = set(frappe.get_all("Payment Entry", filters={"custom_import_document": pi.custom_import_document, "docstatus": 1,
 		"party_type": "Supplier", "party": pi.supplier, "unallocated_amount": [">", 0]}, pluck="name"))
