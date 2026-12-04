@@ -1,0 +1,161 @@
+{
+ "actions": [],
+ "creation": "2026-12-03 12:00:00",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "links": [],
+ "modified": "2026-12-03 12:00:00",
+ "modified_by": "Administrator",
+ "module": "Importmanager",
+ "name": "GD Item",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "field_order": [
+  "line_no",
+  "purchase_invoice",
+  "purchase_invoice_item",
+  "item_code",
+  "item_name",
+  "qty",
+  "amount",
+  "assessed_value",
+  "cd",
+  "acd",
+  "rd",
+  "sales_tax",
+  "ast",
+  "income_tax",
+  "cess",
+  "assessment_difference"
+ ],
+ "fields": [
+  {
+   "fieldname": "line_no",
+   "fieldtype": "Int",
+   "label": "HS Line No",
+   "in_list_view": 1,
+   "columns": 1
+  },
+  {
+   "fieldname": "purchase_invoice",
+   "fieldtype": "Link",
+   "label": "Purchase Invoice",
+   "options": "Purchase Invoice",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "purchase_invoice_item",
+   "fieldtype": "Data",
+   "label": "Purchase Invoice Item",
+   "reqd": 1,
+   "hidden": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "item_code",
+   "fieldtype": "Link",
+   "label": "Item",
+   "options": "Item",
+   "reqd": 1,
+   "in_list_view": 1,
+   "columns": 2
+  },
+  {
+   "fieldname": "item_name",
+   "fieldtype": "Data",
+   "label": "Item Name",
+   "read_only": 1
+  },
+  {
+   "fieldname": "qty",
+   "fieldtype": "Float",
+   "label": "Quantity",
+   "in_list_view": 1,
+   "columns": 1
+  },
+  {
+   "fieldname": "amount",
+   "fieldtype": "Currency",
+   "label": "Invoice Value",
+   "read_only": 1,
+   "in_list_view": 1,
+   "columns": 2
+  },
+  {
+   "fieldname": "assessed_value",
+   "fieldtype": "Currency",
+   "label": "Assessed Value",
+   "read_only": 1,
+   "in_list_view": 0,
+   "columns": 1
+  },
+  {
+   "fieldname": "cd",
+   "fieldtype": "Currency",
+   "label": "Customs Duty",
+   "read_only": 1,
+   "in_list_view": 1,
+   "columns": 1
+  },
+  {
+   "fieldname": "acd",
+   "fieldtype": "Currency",
+   "label": "Additional Customs Duty",
+   "read_only": 1,
+   "in_list_view": 0,
+   "columns": 1
+  },
+  {
+   "fieldname": "rd",
+   "fieldtype": "Currency",
+   "label": "Regulatory Duty",
+   "read_only": 1,
+   "in_list_view": 0,
+   "columns": 1
+  },
+  {
+   "fieldname": "sales_tax",
+   "fieldtype": "Currency",
+   "label": "Sales Tax",
+   "read_only": 1,
+   "in_list_view": 1,
+   "columns": 1
+  },
+  {
+   "fieldname": "ast",
+   "fieldtype": "Currency",
+   "label": "Additional Sales Tax",
+   "read_only": 1,
+   "in_list_view": 0,
+   "columns": 1
+  },
+  {
+   "fieldname": "income_tax",
+   "fieldtype": "Currency",
+   "label": "Income Tax",
+   "read_only": 1,
+   "in_list_view": 0,
+   "columns": 1
+  },
+  {
+   "fieldname": "cess",
+   "fieldtype": "Currency",
+   "label": "Cess",
+   "read_only": 1,
+   "in_list_view": 0,
+   "columns": 1
+  },
+  {
+   "fieldname": "assessment_difference",
+   "fieldtype": "Currency",
+   "label": "Assessment Difference",
+   "read_only": 1
+  }
+ ],
+ "istable": 1,
+ "editable_grid": 1
+}

@@ -21,6 +21,9 @@ class LetterOfCredit(Document):
         self.base_lc_amount = self.exchange_rate * self.lc_amount
     
     def update_party_status(self):
+        # only sites that keep letters of credit as parties have this doctype
+        if not frappe.db.exists("DocType", "Party"):
+            return
         party_name = frappe.db.exists(
             "Party",
             {"party_type": "Letter of Credit", "party_name": self.name}

@@ -1,6 +1,7 @@
 {
  "actions": [],
- "autoname": "naming_series:",
+ "allow_rename": 1,
+ "autoname": "",
  "creation": "2024-11-30 10:05:03.757601",
  "doctype": "DocType",
  "engine": "InnoDB",
@@ -8,6 +9,9 @@
   "import_data_tab",
   "section_break_0uqv",
   "date",
+  "material_request",
+  "paid_by",
+  "reference",
   "linked_purchase_order",
   "naming_series",
   "column_break_5ski",
@@ -51,6 +55,30 @@
    "label": "Date",
    "reqd": 1,
    "width": "100"
+  },
+  {
+   "fieldname": "material_request",
+   "fieldtype": "Link",
+   "options": "Material Request",
+   "label": "Requisition",
+   "in_standard_filter": 1,
+   "search_index": 1,
+   "description": "The approved import requisition this import fulfils"
+  },
+  {
+   "fieldname": "paid_by",
+   "fieldtype": "Select",
+   "label": "Paid By",
+   "options": "\nLetter Of Credit\nWire Transfer\nOther",
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "reference",
+   "fieldtype": "Data",
+   "label": "LC / Contract / Transfer Reference",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "search_index": 1
   },
   {
    "fieldname": "bl_no",
@@ -212,7 +240,8 @@
    "fieldname": "naming_series",
    "fieldtype": "Select",
    "label": "Naming Series",
-   "options": "{linked_purchase_order}"
+   "options": "{linked_purchase_order}",
+   "hidden": 1
   },
   {
    "fieldname": "lc_no",
@@ -234,7 +263,7 @@
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2025-09-11 14:31:45.064067",
+ "modified": "2026-12-03 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "Importmanager",
  "name": "ImportDoc",
@@ -281,5 +310,6 @@
  "sort_field": "modified",
  "sort_order": "DESC",
  "states": [],
- "track_changes": 1
+ "track_changes": 1,
+ "search_fields": "reference,lc_no,supplier,gd_no"
 }

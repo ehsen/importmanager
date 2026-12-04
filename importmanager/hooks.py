@@ -119,6 +119,7 @@ fixtures = [
 
 # before_install = "importmanager.install.before_install"
 after_install = "importmanager.app_install_hooks.create_party_types"
+after_migrate = "importmanager.app_install_hooks.ensure_import_fields"
 
 # Uninstallation
 # ------------
@@ -166,7 +167,7 @@ after_install = "importmanager.app_install_hooks.create_party_types"
 
 override_doctype_class = {
  	"Landed Cost Voucher": "importmanager.importmanager.overrides.custom_landed_cost_voucher.CustomLandedCostVoucher",
-     "Item Tax Template":"importmanager.importmanager.overrides.custom_item_tax_template.CustomItemTaxTemplate"
+     
 }
 
 # Document Events
@@ -175,11 +176,13 @@ override_doctype_class = {
 
 doc_events = {
 	"Sales Invoice": {
-		"on_submit": "importmanager.importmanager.controllers.charge_allocation_controller.on_submit_create_allocation_entries",
+		#"on_submit": "importmanager.importmanager.controllers.charge_allocation_controller.on_submit_create_allocation_entries",
 	},
     "Purchase Invoice": {
 		"on_update": "importmanager.import_utils.set_expense_head",
-        "on_submit": "importmanager.import_utils.on_submit_purchase_invoice",
+        "on_submit": ["importmanager.import_utils.on_submit_purchase_invoice", "importmanager.api.on_submit_import_invoice"],
+        "before_cancel": "importmanager.api.before_cancel_import_invoice",
+        "before_validate": "importmanager.api.apply_import_advances",
         "on_cancel": "importmanager.import_utils.on_cancel_purchase_invoice",
         "autoname": "importmanager.import_utils.autoname_purchase_invoice"
 	},
@@ -187,13 +190,21 @@ doc_events = {
         "on_submit": "importmanager.import_utils.on_submit_journal_entry",
         "on_cancel": "importmanager.import_utils.on_cancel_journal_entry"
     },
-    "Landed Cost Voucher": {
-        "on_submit": "importmanager.import_utils.on_submit_landed_cost_voucher",
-        "on_cancel": "importmanager.import_utils.on_cancel_landed_cost_voucher"
-    },
     "Cash Payment Voucher": {
         "on_submit": "importmanager.import_utils.on_submit_cash_payment_voucher",
         "on_cancel": "importmanager.import_utils.on_cancel_cash_payment_voucher"
+    },
+    "Bank Payment Voucher": {
+        "on_submit": "importmanager.import_utils.on_submit_bank_payment_voucher",
+        "on_cancel": "importmanager.import_utils.on_cancel_bank_payment_voucher"
+    },
+    "Cash Receipt Voucher": {
+        "on_submit": "importmanager.import_utils.on_submit_cash_receipt_voucher",
+        "on_cancel": "importmanager.import_utils.on_cancel_cash_receipt_voucher"
+    },
+    "Bank Receipt Voucher": {
+        "on_submit": "importmanager.import_utils.on_submit_bank_receipt_voucher",
+        "on_cancel": "importmanager.import_utils.on_cancel_bank_receipt_voucher"
     }
 }
 
