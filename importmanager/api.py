@@ -211,12 +211,17 @@ def _voucher_info(doctype, name):
 DECLARED = {"cd": "custom_cd", "acd": "custom_acd", "sales_tax": "custom_stamnt", "ast": "custom_ast",
 	"income_tax": "custom_it", "cess": "custom_cess_amount"}
 # taxes the business pays but that are never part of what the goods cost
-NOT_COST = ("sales_tax", "ast", "income_tax", "cess")
+NOT_COST = ("sales_tax", "ast", "income_tax")
+# who a declaration's tax journal owes, and the remark on the payment to each
+GOVERNMENT_PARTIES = {
+	"Pakistan Customs": "Duty and taxes of GD {0} paid to Customs",
+	"Sindh Excise and Taxation": "Sindh Infrastructure Cess of GD {0} paid to Sindh Excise",
+}
 
 
 def _taxes(doc, submitted):
 	"""Duty and taxes as declared on each GD, and the sales / income tax booked by the import's
-	other documents (vendor invoices, vouchers). Customs duty is part of cost; the rest is not."""
+	other documents (vendor invoices, vouchers). Customs duty and cess are part of cost; the rest is not."""
 	declarations = {}
 	for row in get_import_tax_rows(doc.name):
 		d = declarations.setdefault((row.voucher_type, row.voucher), dict.fromkeys(DECLARED, 0))
@@ -266,7 +271,7 @@ def _taxes(doc, submitted):
 
 	totals = {k: flt(sum(d[k] for d in declarations.values()) + sum(r.get(k, 0) for r in others), 2) for k in DECLARED}
 	return {"declarations": sorted(declarations.values(), key=lambda d: str(d["date"])), "others": others, "unmatched": unmatched,
-		"totals": totals, "duty": flt(sum(d["cd"] + d["acd"] for d in declarations.values()), 2),
+		"totals": totals, "duty": flt(sum(d["cd"] + d["acd"] + d["cess"] for d in declarations.values()), 2),
 		"total": flt(sum(totals[k] for k in NOT_COST), 2)}
 
 
@@ -297,8 +302,9 @@ def _describer(doc, figures):
 	"""(doctype, name) -> (particulars, remark): the charge type first; the long remark only as a note."""
 	declared, customs = {}, set()
 	for d in frappe.get_all("Goods Declaration", filters={"import_document": doc.name, "docstatus": 1},
-			fields=["gd_no", "tax_journal", "variance_journal"]):
-		declared[d.tax_journal] = declared[d.variance_journal] = d.gd_no
+			fields=["gd_no", "tax_journal", "variance_journal", "total_cess"]):
+		label = _("Customs duty and cess (GD {0})") if flt(d.total_cess) else _("Customs duty (GD {0})")
+		declared[d.tax_journal] = declared[d.variance_journal] = label.format(d.gd_no)
 	payable = frappe.get_cached_value("Company", doc.company, "custom_default_gov_payable_account")
 	if payable:
 		customs = set(frappe.db.sql_list(
@@ -315,7 +321,7 @@ def _describer(doc, figures):
 			if lc:
 				what = _("LC settled by bank") if lc.debit else _("Transferred to LC Outstanding")
 			elif name in declared:
-				what = _("Customs duty (GD {0})").format(declared[name])
+				what = declared[name]
 			elif name in goods:
 				what = _("Commercial invoice")
 			elif _charge_type(doctype, name):
@@ -851,9 +857,12 @@ def apply_import_advances(pi, method=None):
 
 
 @frappe.whitelist()
-def pay_customs(declaration):
-	"""An unsaved Payment Entry settling a declaration's duty and taxes with Customs. A bank voucher
-	naming the import must not be used for this: it would be counted again as an import charge."""
+def pay_customs(declaration, party="Pakistan Customs"):
+	"""An unsaved Payment Entry settling what a declaration owes one government party: duty and taxes
+	to Customs, cess to Sindh Excise. A bank voucher naming the import must not be used for this: it
+	would be counted again as an import charge."""
+	if party not in GOVERNMENT_PARTIES:
+		frappe.throw(_("A declaration owes nothing to {0}.").format(party))
 	gd = frappe.get_doc("Goods Declaration", declaration)
 	gd.check_permission("read")
 	frappe.has_permission("Payment Entry", "create", throw=True)
@@ -861,22 +870,22 @@ def pay_customs(declaration):
 		frappe.throw(_("Submit the declaration first."))
 	payable = frappe.get_cached_value("Company", gd.company, "custom_default_gov_payable_account")
 	owed = frappe.db.sql("""select sum(a.credit_in_account_currency) from `tabJournal Entry Account` a
-		where a.parent = %s and a.account = %s and a.party = 'Pakistan Customs'""", (gd.tax_journal, payable))[0][0]
+		where a.parent = %s and a.account = %s and a.party = %s""", (gd.tax_journal, payable, party))[0][0]
 	for row in frappe.get_all("Payment Entry", filters={"custom_import_document": gd.import_document, "party_type": "Government",
-			"party": "Pakistan Customs", "docstatus": ["<", 2]}, fields=["name", "paid_amount"]):
-		frappe.throw(_("Payment {0} of {1} to Customs is already entered on this import.").format(row.name, row.paid_amount))
+			"party": party, "docstatus": ["<", 2]}, fields=["name", "paid_amount"]):
+		frappe.throw(_("Payment {0} of {1} to {2} is already entered on this import.").format(row.name, row.paid_amount, party))
 	if not flt(owed):
-		frappe.throw(_("Nothing is payable to Customs on this declaration."))
+		frappe.throw(_("Nothing is payable to {0} on this declaration.").format(party))
 	lc = frappe.db.get_value("ImportDoc", gd.import_document, "lc_no")
 	bank = lc and frappe.db.get_value("Letter Of Credit", lc, "payment_bank_account")
 	entry = frappe.new_doc("Payment Entry")
 	entry.update({"payment_type": "Pay", "company": gd.company, "posting_date": today(), "party_type": "Government",
-		"party": "Pakistan Customs", "party_name": "Pakistan Customs", "paid_to": payable, "paid_from": bank,
+		"party": party, "party_name": party, "paid_to": payable, "paid_from": bank,
 		"paid_amount": flt(owed), "received_amount": flt(owed), "source_exchange_rate": 1, "target_exchange_rate": 1,
 		"paid_to_account_currency": frappe.get_cached_value("Account", payable, "account_currency"),
 		"paid_from_account_currency": bank and frappe.get_cached_value("Account", bank, "account_currency"),
 		"reference_no": gd.gd_no, "reference_date": today(), "custom_import_document": gd.import_document,
-		"remarks": _("Duty and taxes of GD {0} paid to Customs").format(gd.gd_no)})
+		"remarks": GOVERNMENT_PARTIES[party].format(gd.gd_no)})
 	out = entry.as_dict()
 	out["__islocal"] = 1
 	return out

@@ -182,7 +182,7 @@ def get_additional_custom_duty_entries(lcv_item,company):
 
 def get_cess_amount_entries(lcv_item,company):
     accounts_list = []
-    debit_dict = {'account':company.custom_cess_account,'debit':lcv_item.custom_cess_amount,'credit':0}
+    debit_dict = {'account':company.custom_unallocated_import_charges_account,'debit':lcv_item.custom_cess_amount,'credit':0}
     credit_dict = {'account':company.custom_default_gov_payable_account,'party_type':'Government','party':'Sindh Excise and Taxation','debit':0,'credit':lcv_item.custom_cess_amount}
     accounts_list.append(debit_dict)
     accounts_list.append(credit_dict)

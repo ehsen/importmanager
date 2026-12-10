@@ -3,8 +3,8 @@
 """Goods Declaration: what the user types from the GD, by HS line.
 
 On Submit it posts the import tax journal (the same builder the Import Landed
-Cost Voucher uses) and, when there is duty, a standard "Regular" Landed Cost
-Voucher so ERPNext itself adds the duty to item valuation. Cancel reverses only
+Cost Voucher uses) and, when there is duty or cess, a standard "Regular" Landed
+Cost Voucher so ERPNext itself adds them to item valuation. Cancel reverses only
 this declaration's own documents.
 """
 
@@ -18,6 +18,7 @@ from importmanager.import_utils import enqueue_import_doc_refresh, post_import_t
 # typed on the HS line, shared among the items under it by invoice value
 AMOUNT_FIELDS = ("assessed_value", "cd", "acd", "rd", "sales_tax", "ast", "income_tax", "cess")
 DUTY_CHARGE_TYPE = "CD+Assessment Difference"
+CESS_CHARGE_TYPE = "Sindh Infrastructure Cess & Stamp Duty"
 
 
 def share_by_value(total, values):
@@ -100,10 +101,8 @@ class GoodsDeclaration(Document):
 			frappe.throw(_("Items not on any HS line (rows {0}).").format(", ".join(loose)))
 		if abs(flt(self.printed_total) - flt(self.total_payable)) >= 1:
 			frappe.throw(_("Your lines total {0} but the printed GD total is {1}.").format(self.total_payable, self.printed_total))
-		if flt(self.total_duty) and not self.country_of_origin:
+		if (flt(self.total_duty) or flt(self.total_cess)) and not self.country_of_origin:
 			frappe.throw(_("Select the Country Of Origin."))
-		if flt(self.total_cess) and not frappe.get_cached_value("Company", self.company, "custom_cess_account"):
-			frappe.throw(_("Set the Cess account on the Company before entering Cess on a GD."))
 		self.check_invoices()
 
 	def check_invoices(self):
@@ -115,7 +114,7 @@ class GoodsDeclaration(Document):
 			)
 			if pi.docstatus != 1 or pi.custom_purchase_invoice_type != "Import" or pi.custom_import_document != self.import_document:
 				frappe.throw(_("{0} must be a submitted Import invoice of {1}.").format(row.purchase_invoice, self.import_document))
-			if (flt(self.total_duty) or flt(row.assessment_difference)) and not pi.update_stock:
+			if (flt(self.total_duty) or flt(self.total_cess) or flt(row.assessment_difference)) and not pi.update_stock:
 				frappe.throw(_("{0} has not brought stock in (Update Stock is off). Receive the goods first.").format(row.purchase_invoice))
 			seen[row.purchase_invoice_item] = seen.get(row.purchase_invoice_item, 0) + flt(row.qty)
 		for pi_item, qty in seen.items():
@@ -156,7 +155,7 @@ class GoodsDeclaration(Document):
 	def make_landed_cost_voucher(self):
 		charges = {}
 		for r in self.items:
-			value = flt(r.cd) + flt(r.acd) + flt(r.rd) + flt(r.assessment_difference)
+			value = flt(r.cd) + flt(r.acd) + flt(r.rd) + flt(r.cess) + flt(r.assessment_difference)
 			charges[r.purchase_invoice_item] = flt(charges.get(r.purchase_invoice_item, 0) + value, 2)
 		total = flt(sum(charges.values()), 2)
 		if not total:
@@ -175,9 +174,15 @@ class GoodsDeclaration(Document):
 		lcv.get_items_from_purchase_receipts()
 		for item in lcv.items:
 			item.applicable_charges = charges.get(item.purchase_receipt_item, 0)
-		lcv.append("taxes", {"expense_account": account, "amount": total,
-			"description": _("Customs duty on GD {0}").format(self.gd_no),
-			"custom_import_charge_type": DUTY_CHARGE_TYPE if frappe.db.exists("Import Charge Type", DUTY_CHARGE_TYPE) else None})
+		# cess is paid on its own challan, so it shows as its own row; the rows add back to the total
+		cess = flt(sum(flt(r.cess) for r in self.items), 2)
+		for amount, label, charge_type in (
+			(flt(total - cess, 2), _("Customs duty on GD {0}"), DUTY_CHARGE_TYPE),
+			(cess, _("Sindh Infrastructure Cess on GD {0}"), CESS_CHARGE_TYPE),
+		):
+			if amount:
+				lcv.append("taxes", {"expense_account": account, "amount": amount, "description": label.format(self.gd_no),
+					"custom_import_charge_type": charge_type if frappe.db.exists("Import Charge Type", charge_type) else None})
 		# submitting the declaration is the permission gate; core only lets Stock Managers write LCVs
 		lcv.flags.ignore_permissions = True
 		lcv.insert()
